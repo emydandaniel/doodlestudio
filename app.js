@@ -1310,6 +1310,7 @@
 
   // Free panning + Multi-touch Pinch-to-Zoom / 2-Finger Pan / 2-Finger Tap Undo
   let lastPan = null;
+  let panPointerId = null;
   const activePointers = new Map();
   let lastPinchDist = null;
   let lastPinchMid = null;
@@ -1322,14 +1323,24 @@
     return [vals[0], vals[1]];
   }
 
+  // Use capture phase on viewport so multi-touch & pan are handled BEFORE drawCanvas sees them
   viewport.addEventListener('pointerdown', (e) => {
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePointers.size >= 2) {
-      // Cancel any accidental single-finger stroke when second finger lands
-      if (state.isDrawing) {
-        state.isDrawing = false;
-        state.points = [];
+      // Cancel any single-finger draw/pan/select immediately
+      state.isDrawing = false;
+      state.isPanning = false;
+      panPointerId = null;
+      lastPan = null;
+      state.points = [];
+      state.marqueeStart = null;
+      if (state.selection) {
+        state.selection.dragging = false;
+        state.selection.resizing = false;
+        state.selection.rotating = false;
+      }
+      if (!state.selection && !state.puppet && !state.warp && !state.bezier) {
         previewCtx.clearRect(0, 0, WIDTH, HEIGHT);
       }
       multiTouchMaxCount = Math.max(multiTouchMaxCount, activePointers.size);
@@ -1340,17 +1351,19 @@
         lastPinchDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
         lastPinchMid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
       }
+      e.stopPropagation();
       return;
     }
 
     if (state.spaceDown || e.button === 1 || state.tool === 'pan') {
       state.isPanning = true;
+      panPointerId = e.pointerId;
       lastPan = { x: e.clientX, y: e.clientY };
       viewport.style.cursor = 'grabbing';
-      viewport.setPointerCapture(e.pointerId);
+      try { viewport.setPointerCapture(e.pointerId); } catch {}
       e.stopPropagation();
     }
-  });
+  }, { capture: true });
 
   viewport.addEventListener('pointermove', (e) => {
     if (activePointers.has(e.pointerId)) {
@@ -1369,33 +1382,39 @@
       state.panX += mid.x - lastPinchMid.x;
       state.panY += mid.y - lastPinchMid.y;
 
-      // Zoom around pinch midpoint
-      const oldZoom = state.zoom;
-      const newZoom = Math.max(0.2, Math.min(6, oldZoom * (dist / lastPinchDist)));
-      if (newZoom !== oldZoom) {
-        const rect = viewport.getBoundingClientRect();
-        const cx = rect.left + rect.width / 2 + state.panX;
-        const cy = rect.top + rect.height / 2 + state.panY;
-        const ratio = newZoom / oldZoom;
-        state.panX -= (mid.x - cx) * (ratio - 1);
-        state.panY -= (mid.y - cy) * (ratio - 1);
-        state.zoom = newZoom;
+      // Zoom around pinch midpoint (guard against tiny pinch distances)
+      if (dist > 15 && lastPinchDist > 15) {
+        const oldZoom = state.zoom;
+        const scaleStep = Math.max(0.85, Math.min(1.18, dist / lastPinchDist));
+        const newZoom = Math.max(0.2, Math.min(6, oldZoom * scaleStep));
+        if (newZoom !== oldZoom) {
+          const rect = viewport.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2 + state.panX;
+          const cy = rect.top + rect.height / 2 + state.panY;
+          const ratio = newZoom / oldZoom;
+          state.panX -= (mid.x - cx) * (ratio - 1);
+          state.panY -= (mid.y - cy) * (ratio - 1);
+          state.zoom = newZoom;
+        }
       }
 
       lastPinchDist = dist;
       lastPinchMid = mid;
       applyTransform();
+      e.stopPropagation();
       return;
     }
 
-    if (state.isPanning && lastPan) {
+    if (state.isPanning && lastPan && e.pointerId === panPointerId) {
       state.panX += e.clientX - lastPan.x;
       state.panY += e.clientY - lastPan.y;
       lastPan = { x: e.clientX, y: e.clientY };
       applyTransform();
+      e.stopPropagation();
     }
-  });
+  }, { capture: true });
 
+  // Clean up pointers on window so a pointerId can NEVER get stuck as a ghost finger
   function handlePointerEnd(e) {
     activePointers.delete(e.pointerId);
     if (activePointers.size < 2) {
@@ -1410,15 +1429,22 @@
       }
       multiTouchMaxCount = 0;
     }
-    if (state.isPanning) {
+    if (state.isPanning && e.pointerId === panPointerId) {
       state.isPanning = false;
+      panPointerId = null;
       lastPan = null;
       viewport.style.cursor = (state.tool === 'pan' || state.spaceDown) ? 'grab' : 'crosshair';
     }
   }
 
-  viewport.addEventListener('pointerup', handlePointerEnd);
-  viewport.addEventListener('pointercancel', handlePointerEnd);
+  window.addEventListener('pointerup', handlePointerEnd);
+  window.addEventListener('pointercancel', handlePointerEnd);
+  window.addEventListener('blur', () => {
+    activePointers.clear();
+    state.isPanning = false;
+    panPointerId = null;
+    lastPan = null;
+  });
 
   drawCanvas.addEventListener('pointerdown', (e) => {
     if (activePointers.size >= 2 || state.spaceDown || e.button === 1 || state.tool === 'pan') return;
@@ -1637,13 +1663,7 @@
   });
 
   drawCanvas.addEventListener('pointermove', (e) => {
-    if (state.isPanning && lastPan) {
-      state.panX += e.clientX - lastPan.x;
-      state.panY += e.clientY - lastPan.y;
-      lastPan = { x: e.clientX, y: e.clientY };
-      applyTransform();
-      return;
-    }
+    if (state.isPanning || activePointers.size >= 2) return;
 
     const pt = getCanvasPoint(e);
 
