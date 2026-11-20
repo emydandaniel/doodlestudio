@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#181a20" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>DoodleStudio — Stickman & Storyteller Sketchpad</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Mobile Fixed Top Bar (Canva / ibisPaint style — no horizontal scrolling!) -->
+    <header class="mobile-topbar mobile-only">
+      <div class="m-top-group">
+        <button id="m-undo" class="m-icon-btn" title="Undo">↩</button>
+        <button id="m-redo" class="m-icon-btn" title="Redo">↪</button>
+      </div>
+      <button id="m-fit" class="m-zoom-pill" title="Reset View / Fit Canvas"><span id="m-zoom-label">100%</span> • Fit</button>
+      <div class="m-top-group">
+        <button id="m-insert-img" class="m-icon-btn" title="Insert Image">📷</button>
+        <button id="m-export" class="btn-primary m-export-btn" title="Export Transparent PNG">⬇ PNG</button>
+        <button id="m-menu" class="m-icon-btn" title="Settings & More">☰</button>
+      </div>
+    </header>
+
+    <!-- Mobile Menu Sheet (Toggles, Trace, Save/Open, Clear) -->
+    <div id="mobile-menu-sheet" class="mobile-sheet mobile-only hidden">
+      <div class="sheet-header">
+        <strong>⚙ Options & File</strong>
+        <button id="m-menu-close" class="mini-btn">✕ Close</button>
+      </div>
+      <div class="sheet-grid">
+        <label class="toggle-chip"><input type="checkbox" id="m-chk-smooth" checked /><span>Smooth Lines</span></label>
+        <label class="toggle-chip"><input type="checkbox" id="m-chk-wobble" checked /><span>Wobble</span></label>
+        <label class="toggle-chip"><input type="checkbox" id="m-chk-behind" /><span>Paint Behind</span></label>
+        <label class="toggle-chip"><input type="checkbox" id="m-chk-gaps" checked /><span>Close Fill Gaps</span></label>
+        <label class="toggle-chip"><input type="checkbox" id="m-chk-onion" /><span>Onion Skin</span></label>
+        <button id="m-bg-toggle" class="btn-secondary">⬜ Canvas: White</button>
+        <button id="m-trace" class="btn-secondary">🖼 Trace Photo</button>
+        <button id="m-save" class="btn-secondary">💾 Save Project</button>
+        <button id="m-open" class="btn-secondary">📂 Open Project</button>
+        <button id="m-export-white" class="btn-secondary">⬇ White BG PNG</button>
+        <button id="m-clear" class="btn-secondary danger">🗑 Clear Canvas</button>
+      </div>
+    </div>
+
+    <!-- Desktop Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon">✏️</span>
+        <span class="brand-name">DoodleStudio</span>
+        <span class="brand-tag">Stickman Creator</span>
+      </div>
+
+      <div class="topbar-center">
+        <button id="btn-undo" class="icon-btn" title="Undo (Ctrl+Z)">↩ Undo</button>
+        <button id="btn-redo" class="icon-btn" title="Redo (Ctrl+Y)">↪ Redo</button>
+        <div class="divider"></div>
+        <button id="btn-clear" class="icon-btn danger" title="Clear Current Frame">🗑 Clear</button>
+        <div class="divider"></div>
+        <label class="toggle-chip" title="Smooth out shaky mouse lines">
+          <input type="checkbox" id="chk-smooth" checked />
+          <span>Smooth Lines</span>
+        </label>
+        <label class="toggle-chip" title="Add subtle hand-drawn Sam O'Nella style wobble to shapes & lines">
+          <input type="checkbox" id="chk-wobble" checked />
+          <span>Hand-Drawn Wobble</span>
+        </label>
+        <label class="toggle-chip" title="Paint colors and shading BEHIND your black outlines so you never mess up your lines">
+          <input type="checkbox" id="chk-paint-behind" />
+          <span>Paint Behind Lines</span>
+        </label>
+        <label class="toggle-chip" title="Automatically seal small gaps in hand-drawn outlines when using the Fill bucket">
+          <input type="checkbox" id="chk-close-gaps" checked />
+          <span>Close Fill Gaps</span>
+        </label>
+        <label class="toggle-chip" title="Show previous frame faintly behind this one">
+          <input type="checkbox" id="chk-onion" />
+          <span>Onion Skin</span>
+        </label>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-insert-img" class="btn-secondary" title="Attach a real image (map, photo, meme) onto your drawing">📷 Insert Image</button>
+        <input type="file" id="insert-img-input" accept="image/*" hidden />
+        <button id="btn-trace-upload" class="btn-secondary" title="Load a faded reference photo to trace over">🖼 Trace Photo</button>
+        <input type="file" id="trace-file-input" accept="image/*" hidden />
+        <button id="btn-save-proj" class="btn-secondary" title="Save editable project file">💾 Save</button>
+        <button id="btn-load-proj" class="btn-secondary" title="Open saved project file">📂 Open</button>
+        <input type="file" id="proj-file-input" accept=".json,.doodle.json" hidden />
+        <button id="btn-copy-png" class="btn-secondary" title="Copy transparent PNG to clipboard">📋 Copy PNG</button>
+        <div class="export-group">
+          <button id="btn-export-trans" class="btn-primary" title="Download PNG with transparent background (best for video editing!)">⬇ Export Transparent PNG</button>
+          <button id="btn-export-white" class="btn-secondary" title="Download PNG with white background">⬇ White BG</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Left Tool Dock (Desktop sidebar; on Mobile acts as Color/Size sheet when opened) -->
+      <aside class="tool-dock">
+        <div class="sheet-header mobile-only">
+          <strong>🎨 Color, Size & Opacity</strong>
+          <button id="m-brush-close" class="mini-btn">✕ Close</button>
+        </div>
+        <div class="tool-section tool-section-tools">
+          <div class="tool-label">Draw</div>
+          <button class="tool-btn" data-tool="select" title="Select & Move / Resize (V)">
+            <span class="t-icon">🔲</span><span>Select / Move</span>
+          </button>
+          <button class="tool-btn" data-tool="pan" title="Pan / Drag View when zoomed in (H or hold Space)">
+            <span class="t-icon">✋</span><span>Pan View</span>
+          </button>
+          <button id="btn-select-all" class="mini-btn" style="width:100%;margin-bottom:2px;" title="Select your whole drawing to move or resize it">⬚ Select Whole Drawing</button>
+          <button class="tool-btn active" data-tool="pen" title="Pen / Brush (B)">
+            <span class="t-icon">🖊️</span><span>Pen</span>
+          </button>
+          <button class="tool-btn" data-tool="steady" title="Steady Pen — Mouse stabilizer that filters out hand shakes (S)">
+            <span class="t-icon">🎯</span><span>Steady Pen</span>
+          </button>
+          <button class="tool-btn" data-tool="bezier" title="Illustrator Curve Pen — Click for straight lines, click & drag for curves, double-click or Enter to finish (P)">
+            <span class="t-icon">✒️</span><span>Curve Pen</span>
+          </button>
+          <button class="tool-btn" data-tool="eraser" title="Eraser (E)">
+            <span class="t-icon">🧽</span><span>Eraser</span>
+          </button>
+          <button class="tool-btn" data-tool="fill" title="Paint Bucket Fill (G)">
+            <span class="t-icon">🪣</span><span>Fill</span>
+          </button>
+          <button class="tool-btn" data-tool="eyedropper" title="Pick Color from Canvas or Image (I)">
+            <span class="t-icon">💧</span><span>Pick Color</span>
+          </button>
+          <button class="tool-btn" data-tool="text" title="Add Text / Label (T)">
+            <span class="t-icon">🔤</span><span>Text</span>
+          </button>
+        </div>
+
+        <div class="tool-section tool-section-tools">
+          <div class="tool-label">Quick Shapes</div>
+          <button class="tool-btn" data-tool="line" title="Line (L)">
+            <span class="t-icon">📏</span><span>Line</span>
+          </button>
+          <button class="tool-btn" data-tool="dot" title="Solid Dot / Eye — Click for instant dot, or drag for custom size (D)">
+            <span class="t-icon">⚫</span><span>Dot / Eye</span>
+          </button>
+          <button class="tool-btn" data-tool="circle" title="Circle / Head (C)">
+            <span class="t-icon">⭕</span><span>Circle</span>
+          </button>
+          <button class="tool-btn" data-tool="rect" title="Box / Rectangle (R)">
+            <span class="t-icon">⬜</span><span>Box</span>
+          </button>
+          <button class="tool-btn" data-tool="arrow" title="Pointer Arrow (A)">
+            <span class="t-icon">➡️</span><span>Arrow</span>
+          </button>
+          <button class="tool-btn" data-tool="bubble" title="Speech Bubble">
+            <span class="t-icon">💬</span><span>Bubble</span>
+          </button>
+        </div>
+
+        <div class="tool-section tool-section-brush" id="brush-panel">
+          <div class="tool-label">Size: <span id="size-val">5</span>px</div>
+          <input type="range" id="brush-size" min="1" max="40" value="5" />
+          <div class="size-presets">
+            <button class="size-dot" data-size="3" title="Fine (3px)">•</button>
+            <button class="size-dot" data-size="6" title="Medium (6px)">●</button>
+            <button class="size-dot" data-size="12" title="Thick (12px)">⬤</button>
+            <button class="size-dot" data-size="22" title="Marker (22px)">⬛</button>
+          </div>
+          <div class="tool-label" style="margin-top:8px;">Opacity: <span id="opacity-val">100</span>%</div>
+          <input type="range" id="brush-opacity" min="10" max="100" value="100" title="Lower opacity for shadows, glass/mirrors, and highlights" />
+        </div>
+
+        <div class="tool-section tool-section-brush" id="colors-panel">
+          <div class="tool-label">Colors</div>
+          <div class="palette" id="color-palette"></div>
+          <div class="custom-color-row">
+            <label for="custom-color">Color 1:</label>
+            <input type="color" id="custom-color" value="#111111" />
+          </div>
+          <label class="toggle-chip" style="margin-top:4px;justify-content:space-between;" title="Blend Color 1 into Color 2 on strokes, shapes, and fills">
+            <span>🌈 Gradient</span>
+            <input type="checkbox" id="chk-gradient" />
+          </label>
+          <div id="gradient-color2-row" class="custom-color-row hidden">
+            <label for="custom-color2">Color 2:</label>
+            <input type="color" id="custom-color2" value="#4f8cff" />
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center Canvas Area -->
+      <main class="canvas-stage" id="canvas-stage">
+        <div class="canvas-controls-bar">
+          <div class="zoom-controls">
+            <button id="btn-zoom-out" class="mini-btn" title="Zoom Out">-</button>
+            <span id="zoom-label">100%</span>
+            <button id="btn-zoom-in" class="mini-btn" title="Zoom In">+</button>
+            <button id="btn-zoom-reset" class="mini-btn" title="Reset View">Fit</button>
+          </div>
+
+          <div id="trace-controls" class="trace-controls hidden">
+            <span>Trace Photo:</span>
+            <input type="range" id="trace-opacity" min="5" max="90" value="35" title="Trace Opacity" />
+            <button id="btn-trace-clear" class="mini-btn danger">Remove Photo</button>
+          </div>
+
+          <div class="bg-toggle">
+            <span>Canvas:</span>
+            <button id="btn-bg-white" class="mini-btn active">White</button>
+            <button id="btn-bg-checker" class="mini-btn">Transparent</button>
+          </div>
+        </div>
+
+        <div class="canvas-viewport" id="canvas-viewport">
+          <div class="canvas-wrapper" id="canvas-wrapper">
+            <div class="artboard-guide" title="16:9 YouTube Frame Guide (you can draw anywhere!)"></div>
+            <canvas id="trace-canvas" width="2400" height="1500"></canvas>
+            <canvas id="onion-canvas" width="2400" height="1500"></canvas>
+            <canvas id="draw-canvas" width="2400" height="1500"></canvas>
+            <canvas id="preview-canvas" width="2400" height="1500"></canvas>
+            <!-- Interactive Pose Rig Overlay -->
+            <svg id="rig-overlay" class="hidden" viewBox="0 0 2400 1500"></svg>
+          </div>
+        </div>
+
+        <!-- Rig Action Bar (shown when posing a stickman) -->
+        <div id="rig-bar" class="rig-bar hidden">
+          <span>🦴 <strong>Poseable Stickman:</strong> Drag the colored dots to pose!</span>
+          <label>
+            <input type="checkbox" id="rig-hair" checked /> Messy Hair
+          </label>
+          <select id="rig-face">
+            <option value="derpy">Derpy Eyes</option>
+            <option value="happy">Happy</option>
+            <option value="shocked">Shocked</option>
+            <option value="angry">Angry</option>
+            <option value="smug">Smug</option>
+            <option value="dead">Dead (X_X)</option>
+          </select>
+          <button id="btn-rig-bake" class="btn-primary">✅ Stamp onto Canvas</button>
+          <button id="btn-rig-cancel" class="btn-secondary">✖ Cancel</button>
+        </div>
+
+        <!-- Skeleton Rig Action Bar (After Effects-style rigid cutout bones) -->
+        <div id="puppet-bar" class="rig-bar hidden">
+          <span>🦴 <strong>Skeleton Rig:</strong></span>
+          <button id="btn-skel-cut" class="mini-btn active" title="Drag a box around a body part (head, arm, torso) to cut it out">✂️ Cut Part</button>
+          <button id="btn-skel-pivot" class="mini-btn" title="Drag a joint dot to place it at the shoulder, neck, or hip">🎯 Set Joint</button>
+          <button id="btn-skel-pose" class="mini-btn" title="Drag joints to move or green handles to rotate 360°">🔄 Pose</button>
+          <button id="btn-skel-reset" class="btn-secondary">↺ Reset</button>
+          <button id="btn-skel-pose-frame" class="btn-secondary" title="Save this pose as a new frame in Poses tab without closing the rig">📸 +Pose</button>
+          <button id="btn-puppet-bake" class="btn-primary">✅ Stamp & Close</button>
+          <button id="btn-puppet-cancel" class="btn-secondary">✖ Cancel</button>
+        </div>
+
+        <!-- Puppet Warp Action Bar (Photopea-style pin & bend) -->
+        <div id="warp-bar" class="rig-bar hidden">
+          <span>📌 <strong>Puppet Warp:</strong> Click to drop pins, drag pins to bend, right-click pin to remove</span>
+          <button id="btn-warp-reset" class="btn-secondary">↺ Reset</button>
+          <button id="btn-warp-bake" class="btn-primary">✅ Stamp & Close</button>
+          <button id="btn-warp-cancel" class="btn-secondary">✖ Cancel</button>
+        </div>
+
+        <!-- Selection Action Bar (shown when an area is selected) -->
+        <div id="selection-bar" class="rig-bar hidden">
+          <span>🔲 <strong>Selected:</strong></span>
+          <button id="btn-sel-shrink" class="btn-secondary" title="Decrease size">➖ Shrink</button>
+          <button id="btn-sel-grow" class="btn-secondary" title="Increase size">➕ Grow</button>
+          <button id="btn-sel-rot-l" class="btn-secondary" title="Rotate Left 15°">↺</button>
+          <button id="btn-sel-rot-r" class="btn-secondary" title="Rotate Right 15°">↻</button>
+          <button id="btn-sel-warp" class="btn-secondary" title="Warp/bend just this selection (great for fitting a map onto a tilted board!)">📌 Warp</button>
+          <button id="btn-sel-dup" class="btn-secondary">⧉ Duplicate</button>
+          <button id="btn-sel-flip" class="btn-secondary">⇄ Flip</button>
+          <button id="btn-sel-del" class="btn-secondary danger">🗑 Delete</button>
+          <button id="btn-sel-done" class="btn-primary">✅ Place</button>
+        </div>
+
+        <!-- Curve Pen Action Bar (Illustrator-style Bezier path) -->
+        <div id="bezier-bar" class="rig-bar hidden">
+          <span>✒️ <strong>Curve Pen:</strong> Drag points/handles to adjust • Right-click point = Straight/Curve • Double-click = finish</span>
+          <button id="btn-bez-undo" class="btn-secondary">↩ Undo Point</button>
+          <button id="btn-bez-close" class="btn-secondary">🔒 Close Shape</button>
+          <button id="btn-bez-finish" class="btn-primary">✅ Finish</button>
+          <button id="btn-bez-cancel" class="btn-secondary">✖ Cancel</button>
+        </div>
+
+        <!-- Text Input Popover -->
+        <div id="text-popover" class="text-popover hidden">
+          <input type="text" id="text-input" placeholder="Type text & press Enter..." />
+          <select id="text-size">
+            <option value="28">Small</option>
+            <option value="44" selected>Medium</option>
+            <option value="68">Large</option>
+            <option value="96">Huge</option>
+          </select>
+          <button id="btn-text-ok" class="btn-primary">Add</button>
+          <button id="btn-text-cancel" class="btn-secondary">✖</button>
+        </div>
+
+        <!-- Custom Stamp Name Popover (mobile-friendly replacement for prompt()) -->
+        <div id="stamp-name-popover" class="text-popover hidden">
+          <input type="text" id="stamp-name-input" placeholder="Name part (e.g. Main Head)..." />
+          <button id="btn-stamp-name-ok" class="btn-primary">Save</button>
+          <button id="btn-stamp-name-cancel" class="btn-secondary">✖</button>
+        </div>
+      </main>
+
+      <!-- Right Panel: Instant Stamps, Stickman Rig & Frames -->
+      <aside class="right-panel">
+        <div class="sheet-header mobile-only">
+          <strong>🎭 Stamps, Rig & Poses</strong>
+          <button id="m-right-close" class="mini-btn">✕ Close</button>
+        </div>
+        <div class="panel-tabs">
+          <button class="panel-tab active" data-tab="stamps">🎭 Quick Stamps</button>
+          <button class="panel-tab" data-tab="frames">🎞 Poses (<span id="frame-count">1</span>)</button>
+        </div>
+
+        <!-- Stamps Tab -->
+        <div class="tab-content active" id="tab-stamps">
+          <div class="rig-promo">
+            <button id="btn-spawn-rig" class="btn-rig-launch">
+              🦴 Drop Poseable Stickman
+            </button>
+            <button id="btn-spawn-puppet" class="btn-rig-launch" style="margin-top:6px;background:#7950f2;">
+              🦾 Skeleton Rig (Your Drawing)
+            </button>
+            <button id="btn-spawn-warp" class="btn-rig-launch" style="margin-top:6px;background:#e67700;">
+              📌 Puppet Warp (Photopea Style)
+            </button>
+            <p class="hint">Skeleton Rig = rigid joints. Puppet Warp = bend & squish!</p>
+          </div>
+
+          <div class="stamp-category">
+            <div class="cat-title" style="display:flex;justify-content:space-between;align-items:center;">
+              <span>⭐ My Saved Parts / Heads</span>
+              <button id="btn-save-custom-stamp" class="mini-btn" title="Save current drawing (or active selection) as a reusable stamp">+ Save</button>
+            </div>
+            <div class="stamp-grid" id="stamp-grid-custom"></div>
+          </div>
+
+          <div class="stamp-category">
+            <div class="cat-title">Characters & Animals (Click canvas to place)</div>
+            <div class="stamp-grid" id="stamp-grid-chars"></div>
+          </div>
+
+          <div class="stamp-category">
+            <div class="cat-title">Faces & Expressions</div>
+            <div class="stamp-grid" id="stamp-grid-faces"></div>
+          </div>
+
+          <div class="stamp-category">
+            <div class="cat-title">Props & Symbols</div>
+            <div class="stamp-grid" id="stamp-grid-props"></div>
+          </div>
+
+          <div class="stamp-options">
+            <label>Stamp Size: <span id="stamp-scale-val">100</span>%</label>
+            <input type="range" id="stamp-scale" min="40" max="220" value="100" />
+            <label class="toggle-chip">
+              <input type="checkbox" id="chk-stamp-flip" />
+              <span>Flip Horizontal</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Frames / Poses Tab -->
+        <div class="tab-content" id="tab-frames">
+          <div class="frames-actions">
+            <button id="btn-frame-add" class="btn-secondary">+ Blank Pose</button>
+            <button id="btn-frame-dup" class="btn-primary">⧉ Duplicate Pose</button>
+          </div>
+          <p class="hint">Make quick talking/moving variations for your video, then export each pose!</p>
+          <div class="frames-list" id="frames-list"></div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Mobile Bottom Tool Dock (Pinned Color/Size | Compact Icon Tools | Pinned Stamps/Rig) -->
+    <nav class="mobile-dock mobile-only" id="mobile-dock">
+      <button id="m-color-btn" class="m-dock-pin" title="Color, Size & Opacity">
+        <span id="m-color-swatch" class="m-color-dot"></span>
+        <span id="m-size-badge" class="m-tiny-lbl">5px</span>
+      </button>
+      <div class="m-dock-tools">
+        <button class="m-tool-btn active" data-tool="pen"><span>🖊️</span><small>Pen</small></button>
+        <button class="m-tool-btn" data-tool="steady"><span>🎯</span><small>Steady</small></button>
+        <button class="m-tool-btn" data-tool="bezier"><span>✒️</span><small>Curve</small></button>
+        <button class="m-tool-btn" data-tool="eraser"><span>🧽</span><small>Erase</small></button>
+        <button class="m-tool-btn" data-tool="fill"><span>🪣</span><small>Fill</small></button>
+        <button class="m-tool-btn" data-tool="select"><span>🔲</span><small>Select</small></button>
+        <button class="m-tool-btn" id="m-select-all"><span>⬚</span><small>All</small></button>
+        <button class="m-tool-btn" data-tool="eyedropper"><span>💧</span><small>Pick</small></button>
+        <button class="m-tool-btn" data-tool="dot"><span>⚫</span><small>Dot</small></button>
+        <button class="m-tool-btn" data-tool="line"><span>📏</span><small>Line</small></button>
+        <button class="m-tool-btn" data-tool="circle"><span>⭕</span><small>Circle</small></button>
+        <button class="m-tool-btn" data-tool="rect"><span>⬜</span><small>Box</small></button>
+        <button class="m-tool-btn" data-tool="arrow"><span>➡️</span><small>Arrow</small></button>
+        <button class="m-tool-btn" data-tool="bubble"><span>💬</span><small>Bubble</small></button>
+        <button class="m-tool-btn" data-tool="text"><span>🔤</span><small>Text</small></button>
+        <button class="m-tool-btn" data-tool="pan"><span>✋</span><small>Pan</small></button>
+      </div>
+      <button id="m-stamps-btn" class="m-dock-pin m-dock-accent" title="Stamps, Rig & Poses">
+        <span>🎭</span>
+        <span class="m-tiny-lbl">Rig/More</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="stamps.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
