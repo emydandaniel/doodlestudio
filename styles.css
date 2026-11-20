@@ -666,7 +666,7 @@ button:active {
 
 /* Mobile & Tablet Responsive Layout (Canva / ibisPaint style) */
 @media (max-width: 950px), (max-height: 540px) {
-  .mobile-only {
+  .mobile-only:not(.hidden) {
     display: flex !important;
   }
 

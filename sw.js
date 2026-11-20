@@ -1,4 +1,4 @@
-const CACHE_NAME = 'doodlestudio-v4';
+const CACHE_NAME = 'doodlestudio-v5';
 const ASSETS = [
   './',
   './index.html',
