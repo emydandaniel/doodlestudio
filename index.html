@@ -38,6 +38,7 @@
         <label class="toggle-chip"><input type="checkbox" id="m-chk-behind" /><span>Paint Behind</span></label>
         <label class="toggle-chip"><input type="checkbox" id="m-chk-gaps" checked /><span>Close Fill Gaps</span></label>
         <label class="toggle-chip"><input type="checkbox" id="m-chk-onion" /><span>Onion Skin</span></label>
+        <label class="toggle-chip" title="Float the drawing cursor above your finger so you can see what you're drawing"><input type="checkbox" id="m-chk-touch-offset" checked /><span>👆 Finger Offset</span></label>
         <button id="m-bg-toggle" class="btn-secondary">⬜ Canvas: White</button>
         <button id="m-trace" class="btn-secondary">🖼 Trace Photo</button>
         <button id="m-save" class="btn-secondary">💾 Save Project</button>
@@ -109,8 +110,11 @@
         </div>
         <div class="tool-section tool-section-tools">
           <div class="tool-label">Draw</div>
-          <button class="tool-btn" data-tool="select" title="Select & Move / Resize (V)">
+          <button class="tool-btn" data-tool="select" title="Box Select & Move / Resize / Rotate (V)">
             <span class="t-icon">🔲</span><span>Select / Move</span>
+          </button>
+          <button class="tool-btn" data-tool="lasso" title="Freehand Lasso Select — Draw a loop around any angled part (Q)">
+            <span class="t-icon">🪢</span><span>Lasso Select</span>
           </button>
           <button class="tool-btn" data-tool="pan" title="Pan / Drag View when zoomed in (H or hold Space)">
             <span class="t-icon">✋</span><span>Pan View</span>
@@ -156,8 +160,14 @@
           <button class="tool-btn" data-tool="arrow" title="Pointer Arrow (A)">
             <span class="t-icon">➡️</span><span>Arrow</span>
           </button>
+          <button class="tool-btn" data-tool="curvedarrow" title="Curved Arrow — Click & drag to arch cleanly">
+            <span class="t-icon">↪️</span><span>Curve Arrow</span>
+          </button>
           <button class="tool-btn" data-tool="bubble" title="Speech Bubble">
             <span class="t-icon">💬</span><span>Bubble</span>
+          </button>
+          <button class="tool-btn" data-tool="shadow" title="Ground Shadow — Click & drag an oval shadow under characters">
+            <span class="t-icon">🌑</span><span>Shadow</span>
           </button>
         </div>
 
@@ -220,7 +230,10 @@
             <div class="artboard-guide" title="16:9 YouTube Frame Guide (you can draw anywhere!)"></div>
             <canvas id="trace-canvas" width="2400" height="1500"></canvas>
             <canvas id="onion-canvas" width="2400" height="1500"></canvas>
+            <canvas id="layers-below-canvas" width="2400" height="1500"></canvas>
             <canvas id="draw-canvas" width="2400" height="1500"></canvas>
+            <canvas id="text-layer-canvas" width="2400" height="1500"></canvas>
+            <canvas id="layers-above-canvas" width="2400" height="1500"></canvas>
             <canvas id="preview-canvas" width="2400" height="1500"></canvas>
             <!-- Interactive Pose Rig Overlay -->
             <svg id="rig-overlay" class="hidden" viewBox="0 0 2400 1500"></svg>
@@ -272,6 +285,11 @@
           <button id="btn-sel-grow" class="btn-secondary" title="Increase size">➕ Grow</button>
           <button id="btn-sel-rot-l" class="btn-secondary" title="Rotate Left 15°">↺</button>
           <button id="btn-sel-rot-r" class="btn-secondary" title="Rotate Right 15°">↻</button>
+          <button id="btn-sel-nudge-l" class="btn-secondary" title="Nudge Left">◀</button>
+          <button id="btn-sel-nudge-u" class="btn-secondary" title="Nudge Up">▲</button>
+          <button id="btn-sel-nudge-d" class="btn-secondary" title="Nudge Down">▼</button>
+          <button id="btn-sel-nudge-r" class="btn-secondary" title="Nudge Right">▶</button>
+          <button id="btn-sel-rmbg" class="btn-secondary" title="Remove white/light background from this image">✂️ Remove BG</button>
           <button id="btn-sel-warp" class="btn-secondary" title="Warp/bend just this selection (great for fitting a map onto a tilted board!)">📌 Warp</button>
           <button id="btn-sel-dup" class="btn-secondary">⧉ Duplicate</button>
           <button id="btn-sel-flip" class="btn-secondary">⇄ Flip</button>
@@ -288,17 +306,48 @@
           <button id="btn-bez-cancel" class="btn-secondary">✖ Cancel</button>
         </div>
 
-        <!-- Text Input Popover -->
+        <!-- Text Selection Action Bar (shown when an editable text is selected) -->
+        <div id="text-bar" class="rig-bar hidden">
+          <span>🔤 <strong>Text:</strong></span>
+          <button id="btn-tbar-edit" class="btn-primary">✏️ Edit</button>
+          <button id="btn-tbar-shrink" class="btn-secondary" title="Smaller text">➖</button>
+          <button id="btn-tbar-grow" class="btn-secondary" title="Larger text">➕</button>
+          <button id="btn-tbar-rot-l" class="btn-secondary" title="Rotate Left 15°">↺</button>
+          <button id="btn-tbar-rot-r" class="btn-secondary" title="Rotate Right 15°">↻</button>
+          <button id="btn-tbar-nudge-l" class="btn-secondary" title="Nudge Left">◀</button>
+          <button id="btn-tbar-nudge-u" class="btn-secondary" title="Nudge Up">▲</button>
+          <button id="btn-tbar-nudge-d" class="btn-secondary" title="Nudge Down">▼</button>
+          <button id="btn-tbar-nudge-r" class="btn-secondary" title="Nudge Right">▶</button>
+          <button id="btn-tbar-dup" class="btn-secondary">⧉ Duplicate</button>
+          <button id="btn-tbar-bake" class="btn-secondary" title="Convert text into pixels so you can erase or warp it">🖼 Flatten</button>
+          <button id="btn-tbar-del" class="btn-secondary danger">🗑 Delete</button>
+          <button id="btn-tbar-done" class="btn-secondary">✅ Done</button>
+        </div>
+
+        <!-- Text Input Popover (supports multi-line text) -->
         <div id="text-popover" class="text-popover hidden">
-          <input type="text" id="text-input" placeholder="Type text & press Enter..." />
-          <select id="text-size">
-            <option value="28">Small</option>
-            <option value="44" selected>Medium</option>
-            <option value="68">Large</option>
-            <option value="96">Huge</option>
-          </select>
-          <button id="btn-text-ok" class="btn-primary">Add</button>
-          <button id="btn-text-cancel" class="btn-secondary">✖</button>
+          <textarea id="text-input" rows="3" placeholder="Type text...&#10;Enter = new line | Ctrl+Enter = save"></textarea>
+          <div class="text-popover-controls">
+            <select id="text-font" title="Font style">
+              <option value="comic" selected>Hand-Drawn</option>
+              <option value="sans">Clean Bold</option>
+              <option value="impact">Meme / Impact</option>
+            </select>
+            <select id="text-size">
+              <option value="28">Small</option>
+              <option value="44" selected>Medium</option>
+              <option value="68">Large</option>
+              <option value="96">Huge</option>
+            </select>
+            <select id="text-align" title="Text alignment">
+              <option value="center" selected>Center</option>
+              <option value="left">Left</option>
+              <option value="right">Right</option>
+            </select>
+            <input type="color" id="text-color" value="#111111" title="Text Color" style="width:32px;height:28px;border:none;background:none;cursor:pointer;" />
+            <button id="btn-text-ok" class="btn-primary">Save</button>
+            <button id="btn-text-cancel" class="btn-secondary">✖</button>
+          </div>
         </div>
 
         <!-- Custom Stamp Name Popover (mobile-friendly replacement for prompt()) -->
@@ -316,8 +365,10 @@
           <button id="m-right-close" class="mini-btn">✕ Close</button>
         </div>
         <div class="panel-tabs">
-          <button class="panel-tab active" data-tab="stamps">🎭 Quick Stamps</button>
+          <button class="panel-tab active" data-tab="stamps">🎭 Stamps</button>
+          <button class="panel-tab" data-tab="layers">📚 Layers (<span id="layer-count">1</span>)</button>
           <button class="panel-tab" data-tab="frames">🎞 Poses (<span id="frame-count">1</span>)</button>
+          <button class="panel-tab" data-tab="ai">🤖 AI</button>
         </div>
 
         <!-- Stamps Tab -->
@@ -368,6 +419,25 @@
           </div>
         </div>
 
+        <!-- Layers Tab -->
+        <div class="tab-content" id="tab-layers">
+          <div class="frames-actions">
+            <button id="btn-layer-add" class="btn-primary">+ Layer</button>
+            <button id="btn-layer-merge" class="btn-secondary" title="Merge active layer into the one below">⬇ Merge</button>
+            <button id="btn-layer-merge-all" class="btn-secondary" title="Flatten all visible layers into one">⫶ Merge All</button>
+          </div>
+          <label class="toggle-chip" title="Automatically put each stamp, image, text, or rig on its own layer">
+            <input type="checkbox" id="chk-autolayer-obj" />
+            <span>✨ Auto-Layer Stamps & Images</span>
+          </label>
+          <label class="toggle-chip" title="Automatically create a new layer for every single stroke or shape you draw">
+            <input type="checkbox" id="chk-autolayer-stroke" />
+            <span>✏️ Auto-Layer Every Stroke</span>
+          </label>
+          <p class="hint">Draw heads, hats, or props on separate layers so moving one never affects what's underneath!</p>
+          <div class="frames-list" id="layers-list"></div>
+        </div>
+
         <!-- Frames / Poses Tab -->
         <div class="tab-content" id="tab-frames">
           <div class="frames-actions">
@@ -376,6 +446,57 @@
           </div>
           <p class="hint">Make quick talking/moving variations for your video, then export each pose!</p>
           <div class="frames-list" id="frames-list"></div>
+        </div>
+
+        <!-- AI Drawing Agent Tab -->
+        <div class="tab-content" id="tab-ai">
+          <div class="ai-box">
+            <div class="cat-title">Gemini API Key (Google AI Studio Free Tier)</div>
+            <input type="password" id="ai-api-key" class="ai-input" placeholder="Paste Gemini API key (auto-saved)..." />
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;font-size:11px;color:var(--text-muted);">
+              <a href="https://aistudio.google.com/apikey" target="_blank" style="color:var(--accent);">Get free key ↗</a>
+              <button id="btn-ai-load-models" class="mini-btn" title="Fetch available models for your API key">🔄 Load Models</button>
+            </div>
+            <div style="margin-top:4px;">
+              <input id="ai-model" list="ai-models-list" class="ai-input" style="width:100%;" value="gemini-2.5-flash" placeholder="Type or choose model ID..." />
+              <datalist id="ai-models-list">
+                <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+              </datalist>
+            </div>
+          </div>
+
+          <div class="ai-box">
+            <div class="cat-title">Reference Image (Optional)</div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="btn-ai-ref" class="btn-secondary" style="flex:1;">🖼 Attach Ref Image</button>
+              <button id="btn-ai-ref-clear" class="mini-btn danger hidden">✖</button>
+            </div>
+            <input type="file" id="ai-ref-input" accept="image/*" hidden />
+            <img id="ai-ref-preview" class="ai-ref-preview hidden" alt="Reference" />
+          </div>
+
+          <div class="ai-box">
+            <div class="cat-title">What should AI draw or pose?</div>
+            <textarea id="ai-prompt" class="ai-textarea" rows="4" placeholder="e.g. Draw the reference character in the center with a teal tunic, hair bun, stick arms & legs, and angry eyebrows."></textarea>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;font-size:11px;color:var(--text-muted);">
+              <span>Output Size:</span>
+              <select id="ai-svg-size" class="ai-select">
+                <option value="650">Character (Medium)</option>
+                <option value="900" selected>Large (Default)</option>
+                <option value="1280">Match Canvas / 16:9 (1280px)</option>
+              </select>
+            </div>
+            <div style="display:flex;gap:6px;margin-top:6px;">
+              <button id="btn-ai-run" class="btn-primary" style="flex:1;padding:8px;">✨ Draw on Canvas</button>
+              <button id="btn-ai-stop" class="btn-secondary danger hidden" style="padding:8px 12px;">⏹ Stop</button>
+            </div>
+          </div>
+
+          <div id="ai-log" class="ai-log">
+            <div class="hint">AI draws using DoodleStudio's own curves, ovals, fills & layers—so you can edit every part afterward!</div>
+          </div>
         </div>
       </aside>
     </div>
@@ -393,6 +514,7 @@
         <button class="m-tool-btn" data-tool="eraser"><span>🧽</span><small>Erase</small></button>
         <button class="m-tool-btn" data-tool="fill"><span>🪣</span><small>Fill</small></button>
         <button class="m-tool-btn" data-tool="select"><span>🔲</span><small>Select</small></button>
+        <button class="m-tool-btn" data-tool="lasso"><span>🪢</span><small>Lasso</small></button>
         <button class="m-tool-btn" id="m-select-all"><span>⬚</span><small>All</small></button>
         <button class="m-tool-btn" data-tool="eyedropper"><span>💧</span><small>Pick</small></button>
         <button class="m-tool-btn" data-tool="dot"><span>⚫</span><small>Dot</small></button>
@@ -400,7 +522,9 @@
         <button class="m-tool-btn" data-tool="circle"><span>⭕</span><small>Circle</small></button>
         <button class="m-tool-btn" data-tool="rect"><span>⬜</span><small>Box</small></button>
         <button class="m-tool-btn" data-tool="arrow"><span>➡️</span><small>Arrow</small></button>
+        <button class="m-tool-btn" data-tool="curvedarrow"><span>↪️</span><small>C-Arrow</small></button>
         <button class="m-tool-btn" data-tool="bubble"><span>💬</span><small>Bubble</small></button>
+        <button class="m-tool-btn" data-tool="shadow"><span>🌑</span><small>Shadow</small></button>
         <button class="m-tool-btn" data-tool="text"><span>🔤</span><small>Text</small></button>
         <button class="m-tool-btn" data-tool="pan"><span>✋</span><small>Pan</small></button>
       </div>
@@ -411,6 +535,7 @@
     </nav>
   </div>
 
+  <div id="touch-cursor" class="touch-cursor hidden" aria-hidden="true"></div>
   <div id="toast" class="toast hidden"></div>
 
   <script src="stamps.js"></script>

@@ -7,8 +7,14 @@
   const traceCtx = traceCanvas.getContext('2d');
   const onionCanvas = document.getElementById('onion-canvas');
   const onionCtx = onionCanvas.getContext('2d');
+  const layersBelowCanvas = document.getElementById('layers-below-canvas');
+  const layersBelowCtx = layersBelowCanvas.getContext('2d');
   const drawCanvas = document.getElementById('draw-canvas');
   const drawCtx = drawCanvas.getContext('2d', { willReadFrequently: true });
+  const textLayerCanvas = document.getElementById('text-layer-canvas');
+  const textLayerCtx = textLayerCanvas.getContext('2d');
+  const layersAboveCanvas = document.getElementById('layers-above-canvas');
+  const layersAboveCtx = layersAboveCanvas.getContext('2d');
   const previewCanvas = document.getElementById('preview-canvas');
   const previewCtx = previewCanvas.getContext('2d');
 
@@ -29,6 +35,9 @@
     onion: false,
     paintBehind: false,
     closeGaps: true,
+    autoLayerObjects: false,
+    autoLayerStrokes: false,
+    touchOffset: true,
     zoom: 0.72,
     panX: 0,
     panY: 0,
@@ -47,8 +56,12 @@
     traceImg: null,
     traceOpacity: 0.35,
     pendingTextPt: null,
+    editingTextId: null,
+    selectedTextId: null,
+    textDrag: null,
     selection: null,
     marqueeStart: null,
+    lassoPoints: [],
     stabilizerPt: null,
     puppet: null,
     warp: null,
@@ -100,6 +113,10 @@
     document.getElementById('brush-opacity').addEventListener('input', (e) => {
       state.opacity = Number(e.target.value) / 100;
       document.getElementById('opacity-val').textContent = e.target.value;
+      if (state.selection) {
+        state.selection.opacity = state.opacity;
+        renderSelectionPreview();
+      }
     });
   }
 
@@ -117,6 +134,9 @@
   function selectTool(toolName) {
     if (state.selection && toolName !== 'select') {
       commitSelection();
+    }
+    if (state.selectedTextId && toolName !== 'select' && toolName !== 'text') {
+      clearSelectedText();
     }
     if (state.bezier && toolName !== 'bezier') {
       finishBezier(false);
@@ -160,8 +180,9 @@
   document.getElementById('chk-wobble').addEventListener('change', (e) => state.wobble = e.target.checked);
   document.getElementById('chk-paint-behind').addEventListener('change', (e) => {
     state.paintBehind = e.target.checked;
-    drawCanvas.style.zIndex = '2';
-    previewCanvas.style.zIndex = state.paintBehind ? '1' : '3';
+    drawCanvas.style.zIndex = '3';
+    textLayerCanvas.style.zIndex = '4';
+    previewCanvas.style.zIndex = state.paintBehind ? '2' : '6';
     showToast(state.paintBehind ? 'Paint Behind Lines ON — color safely under outlines!' : 'Paint Behind Lines OFF');
   });
   document.getElementById('chk-close-gaps').addEventListener('change', (e) => state.closeGaps = e.target.checked);
@@ -223,30 +244,45 @@
     document.getElementById('btn-bg-white').classList.remove('active');
   });
 
-  // History (Undo/Redo)
+  // History (Undo/Redo — saves both pixels AND editable texts)
   function pushHistory() {
     const maxHist = window.innerWidth <= 900 ? 15 : 35;
     const snap = drawCtx.getImageData(0, 0, WIDTH, HEIGHT);
+    const textsCopy = JSON.parse(JSON.stringify(getActiveLayerTexts()));
     state.history = state.history.slice(0, state.historyIdx + 1);
-    state.history.push(snap);
+    state.history.push({ img: snap, texts: textsCopy });
     if (state.history.length > maxHist) state.history.shift();
     state.historyIdx = state.history.length - 1;
+    saveCurrentFrameSnapshot();
+  }
+
+  function restoreHistoryEntry(entry) {
+    if (!entry) return;
+    if (entry.img) {
+      drawCtx.putImageData(entry.img, 0, 0);
+      const frame = state.frames[state.currentFrame];
+      if (frame) {
+        ensureFrameLayers(frame);
+        frame.layers[frame.activeLayer].texts = JSON.parse(JSON.stringify(entry.texts || []));
+      }
+      renderActiveTexts();
+    } else {
+      drawCtx.putImageData(entry, 0, 0);
+    }
     saveCurrentFrameSnapshot();
   }
 
   function undo() {
     if (state.historyIdx > 0) {
       state.historyIdx--;
-      drawCtx.putImageData(state.history[state.historyIdx], 0, 0);
-      saveCurrentFrameSnapshot();
+      restoreHistoryEntry(state.history[state.historyIdx]);
     }
   }
 
   function redo() {
     if (state.historyIdx < state.history.length - 1) {
       state.historyIdx++;
-      drawCtx.putImageData(state.history[state.historyIdx], 0, 0);
-      saveCurrentFrameSnapshot();
+      restoreHistoryEntry(state.history[state.historyIdx]);
     }
   }
 
@@ -254,16 +290,57 @@
   document.getElementById('btn-redo').addEventListener('click', redo);
   document.getElementById('btn-clear').addEventListener('click', () => {
     drawCtx.clearRect(0, 0, WIDTH, HEIGHT);
+    const frame = state.frames[state.currentFrame];
+    if (frame) {
+      ensureFrameLayers(frame);
+      frame.layers[frame.activeLayer].texts = [];
+    }
+    clearSelectedText();
+    renderActiveTexts();
     pushHistory();
     showToast('Canvas cleared');
   });
 
-  // Coordinate helper
+  // Coordinate helper (supports Touch Offset precision cursor on phones)
+  const touchCursorEl = document.getElementById('touch-cursor');
+  const TOUCH_OFFSET_PX = 56;
+  const OFFSET_TOOLS = new Set([
+    'pen', 'steady', 'bezier', 'eraser', 'fill', 'eyedropper',
+    'text', 'line', 'dot', 'circle', 'rect', 'arrow', 'curvedarrow', 'bubble', 'shadow'
+  ]);
+
+  function useTouchOffset(e) {
+    return (
+      state.touchOffset &&
+      e && e.pointerType === 'touch' &&
+      !state.isPanning &&
+      !state.puppet &&
+      !state.warp &&
+      OFFSET_TOOLS.has(state.tool)
+    );
+  }
+
+  function updateTouchCursor(e) {
+    if (!touchCursorEl) return;
+    if (useTouchOffset(e)) {
+      touchCursorEl.style.left = `${e.clientX}px`;
+      touchCursorEl.style.top = `${e.clientY - TOUCH_OFFSET_PX}px`;
+      touchCursorEl.classList.remove('hidden');
+    } else {
+      touchCursorEl.classList.add('hidden');
+    }
+  }
+
+  function hideTouchCursor() {
+    if (touchCursorEl) touchCursorEl.classList.add('hidden');
+  }
+
   function getCanvasPoint(e) {
     const rect = drawCanvas.getBoundingClientRect();
+    const cy = useTouchOffset(e) ? e.clientY - TOUCH_OFFSET_PX : e.clientY;
     return {
       x: ((e.clientX - rect.left) / rect.width) * WIDTH,
-      y: ((e.clientY - rect.top) / rect.height) * HEIGHT,
+      y: ((cy - rect.top) / rect.height) * HEIGHT,
     };
   }
 
@@ -381,6 +458,31 @@
         p2.x - headLen * Math.cos(angle + Math.PI / 6),
         p2.y - headLen * Math.sin(angle + Math.PI / 6), w * 0.7
       );
+    } else if (tool === 'curvedarrow') {
+      const mx = (p1.x + p2.x) / 2;
+      const my = (p1.y + p2.y) / 2;
+      const dx = p2.x - p1.x;
+      const dy = p2.y - p1.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const curveOffset = Math.min(180, len * 0.28);
+      const nx = dy / len;
+      const ny = -dx / len;
+      const cx = mx + nx * curveOffset;
+      const cy = my + ny * curveOffset;
+
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.quadraticCurveTo(cx, cy, p2.x, p2.y);
+      ctx.stroke();
+
+      const angle = Math.atan2(p2.y - cy, p2.x - cx);
+      const headLen = Math.max(18, state.size * 3.5);
+      ctx.beginPath();
+      ctx.moveTo(p2.x, p2.y);
+      ctx.lineTo(p2.x - headLen * Math.cos(angle - Math.PI / 6), p2.y - headLen * Math.sin(angle - Math.PI / 6));
+      ctx.moveTo(p2.x, p2.y);
+      ctx.lineTo(p2.x - headLen * Math.cos(angle + Math.PI / 6), p2.y - headLen * Math.sin(angle + Math.PI / 6));
+      ctx.stroke();
     } else if (tool === 'bubble') {
       const x1 = Math.min(p1.x, p2.x), x2 = Math.max(p1.x, p2.x);
       const y1 = Math.min(p1.y, p2.y), y2 = Math.max(p1.y, p2.y);
@@ -392,6 +494,24 @@
           [tailX - 10, y2 + 28], [tailX, y2], [x1, y2]
         ], w, true, '#ffffff');
       }
+    } else if (tool === 'shadow') {
+      const cx = (p1.x + p2.x) / 2;
+      const cy = (p1.y + p2.y) / 2;
+      const rx = Math.max(8, Math.abs(p2.x - p1.x) / 2);
+      const ry = Math.max(4, Math.abs(p2.y - p1.y) / 2);
+      const shadowAlpha = state.opacity < 0.99 ? state.opacity : 0.28;
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(1, ry / rx);
+      const grad = ctx.createRadialGradient(0, 0, rx * 0.35, 0, 0, rx);
+      grad.addColorStop(0, `rgba(0, 0, 0, ${shadowAlpha})`);
+      grad.addColorStop(0.8, `rgba(0, 0, 0, ${shadowAlpha * 0.7})`);
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     }
     ctx.restore();
   }
@@ -604,7 +724,10 @@
     previewCtx.save();
     previewCtx.translate(cx, cy);
     previewCtx.rotate(a);
+    previewCtx.save();
+    previewCtx.globalAlpha = sel.opacity !== undefined ? sel.opacity : 1;
     previewCtx.drawImage(sel.canvas, -sel.w / 2, -sel.h / 2, sel.w, sel.h);
+    previewCtx.restore();
     previewCtx.strokeStyle = '#4f8cff';
     previewCtx.lineWidth = 2;
     previewCtx.setLineDash([6, 4]);
@@ -638,6 +761,7 @@
     const sel = state.selection;
     if (!sel) return;
     drawCtx.save();
+    drawCtx.globalAlpha = sel.opacity !== undefined ? sel.opacity : 1;
     drawCtx.translate(sel.x + sel.w / 2, sel.y + sel.h / 2);
     drawCtx.rotate(sel.angle || 0);
     drawCtx.drawImage(sel.canvas, -sel.w / 2, -sel.h / 2, sel.w, sel.h);
@@ -660,8 +784,13 @@
   function duplicateSelection() {
     const sel = state.selection;
     if (!sel) return;
-    // Stamp current selection down, then keep a shifted copy selected
-    drawCtx.drawImage(sel.canvas, sel.x, sel.y, sel.w, sel.h);
+    // Stamp current selection down with its exact rotation, size & opacity, then keep a shifted copy selected
+    drawCtx.save();
+    drawCtx.globalAlpha = sel.opacity !== undefined ? sel.opacity : 1;
+    drawCtx.translate(sel.x + sel.w / 2, sel.y + sel.h / 2);
+    drawCtx.rotate(sel.angle || 0);
+    drawCtx.drawImage(sel.canvas, -sel.w / 2, -sel.h / 2, sel.w, sel.h);
+    drawCtx.restore();
     pushHistory();
     sel.x = Math.min(WIDTH - sel.w, sel.x + 24);
     sel.y = Math.min(HEIGHT - sel.h, sel.y + 24);
@@ -706,6 +835,53 @@
     if (!state.selection) return;
     state.selection.angle = (state.selection.angle || 0) + Math.PI / 12;
     renderSelectionPreview();
+  });
+  function nudgeSelection(dx, dy) {
+    if (!state.selection) return;
+    state.selection.x += dx;
+    state.selection.y += dy;
+    renderSelectionPreview();
+  }
+  document.getElementById('btn-sel-nudge-l').addEventListener('click', () => nudgeSelection(-3, 0));
+  document.getElementById('btn-sel-nudge-u').addEventListener('click', () => nudgeSelection(0, -3));
+  document.getElementById('btn-sel-nudge-d').addEventListener('click', () => nudgeSelection(0, 3));
+  document.getElementById('btn-sel-nudge-r').addEventListener('click', () => nudgeSelection(3, 0));
+  document.getElementById('btn-sel-rmbg').addEventListener('click', () => {
+    const sel = state.selection;
+    if (!sel) return;
+    const c = sel.canvas;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    const img = ctx.getImageData(0, 0, c.width, c.height);
+    const d = img.data;
+    // Edge flood-fill removal of white / near-white background so interior whites (eyes/teeth) stay intact!
+    const w = c.width, h = c.height;
+    const visited = new Uint8Array(w * h);
+    const stack = [];
+    const isLight = (i) => d[i + 3] > 0 && d[i] > 225 && d[i + 1] > 225 && d[i + 2] > 225;
+    for (let x = 0; x < w; x++) {
+      if (isLight(x * 4)) stack.push(x);
+      if (isLight(((h - 1) * w + x) * 4)) stack.push((h - 1) * w + x);
+    }
+    for (let y = 1; y < h - 1; y++) {
+      if (isLight((y * w) * 4)) stack.push(y * w);
+      if (isLight((y * w + w - 1) * 4)) stack.push(y * w + w - 1);
+    }
+    while (stack.length > 0) {
+      const p = stack.pop();
+      if (visited[p]) continue;
+      visited[p] = 1;
+      const i = p * 4;
+      if (!isLight(i)) continue;
+      d[i + 3] = 0;
+      const x = p % w, y = (p - x) / w;
+      if (x > 0) stack.push(p - 1);
+      if (x < w - 1) stack.push(p + 1);
+      if (y > 0) stack.push(p - w);
+      if (y < h - 1) stack.push(p + w);
+    }
+    ctx.putImageData(img, 0, 0);
+    renderSelectionPreview();
+    showToast('✂️ White background removed (kept interior whites like eyes)!');
   });
   document.getElementById('btn-sel-warp').addEventListener('click', () => {
     const sel = state.selection;
@@ -757,8 +933,9 @@
   // Photopea-style Puppet Warp (Pin & Bend)
   const warpBar = document.getElementById('warp-bar');
 
-  function findDrawingBounds() {
-    const img = drawCtx.getImageData(0, 0, WIDTH, HEIGHT).data;
+  function findDrawingBounds(sourceCanvas = drawCanvas) {
+    const sctx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+    const img = sctx.getImageData(0, 0, WIDTH, HEIGHT).data;
     let minX = WIDTH, minY = HEIGHT, maxX = -1, maxY = -1;
     for (let y = 0; y < HEIGHT; y++) {
       for (let x = 0; x < WIDTH; x++) {
@@ -1290,6 +1467,19 @@
   syncCheck('m-chk-gaps', 'chk-close-gaps');
   syncCheck('m-chk-onion', 'chk-onion');
 
+  const mTouchOffsetEl = document.getElementById('m-chk-touch-offset');
+  if (mTouchOffsetEl) {
+    const savedOffset = localStorage.getItem('doodleStudio.touchOffset');
+    state.touchOffset = savedOffset === null ? true : savedOffset === '1';
+    mTouchOffsetEl.checked = state.touchOffset;
+    mTouchOffsetEl.addEventListener('change', () => {
+      state.touchOffset = mTouchOffsetEl.checked;
+      localStorage.setItem('doodleStudio.touchOffset', state.touchOffset ? '1' : '0');
+      if (!state.touchOffset) hideTouchCursor();
+      showToast(state.touchOffset ? '👆 Finger Offset ON — cursor floats above finger' : '👆 Finger Offset OFF');
+    });
+  }
+
   const mBgToggle = document.getElementById('m-bg-toggle');
   mBgToggle.addEventListener('click', () => {
     const isChecker = wrapper.classList.toggle('checker');
@@ -1360,7 +1550,7 @@
       panPointerId = e.pointerId;
       lastPan = { x: e.clientX, y: e.clientY };
       viewport.style.cursor = 'grabbing';
-      try { viewport.setPointerCapture(e.pointerId); } catch {}
+      try { viewport.setPointerCapture(e.pointerId); } catch { }
       e.stopPropagation();
     }
   }, { capture: true });
@@ -1450,6 +1640,7 @@
     if (activePointers.size >= 2 || state.spaceDown || e.button === 1 || state.tool === 'pan') return;
     // Close mobile popups when user starts drawing
     closeAllMobileSheets();
+    updateTouchCursor(e);
 
     const pt = getCanvasPoint(e);
 
@@ -1514,12 +1705,27 @@
     }
 
     if (state.activeStamp) {
+      ensureFreshAutoLayer(true);
       renderStampAt(drawCtx, state.activeStamp, pt.x, pt.y);
       pushHistory();
       return;
     }
 
     if (state.tool === 'select') {
+      const hitT = hitTestText(pt, e);
+      if (hitT && !state.selection) {
+        selectTextItem(hitT.item);
+        state.textDrag = {
+          mode: hitT.hitRotate ? 'rotate' : 'move',
+          offsetX: pt.x - hitT.item.x,
+          offsetY: pt.y - hitT.item.y,
+        };
+        drawCanvas.setPointerCapture(e.pointerId);
+        return;
+      }
+      if (state.selectedTextId && !hitT) {
+        clearSelectedText();
+      }
       if (state.selection) {
         const sel = state.selection;
         const rHit = hitRad(e, 14);
@@ -1556,6 +1762,14 @@
       return;
     }
 
+    if (state.tool === 'lasso') {
+      if (state.selection) commitSelection();
+      state.isDrawing = true;
+      state.lassoPoints = [pt];
+      drawCanvas.setPointerCapture(e.pointerId);
+      return;
+    }
+
     if (state.tool === 'fill') {
       floodFill(pt.x, pt.y, state.color);
       pushHistory();
@@ -1580,6 +1794,7 @@
 
     if (state.tool === 'bezier') {
       if (!state.bezier) {
+        ensureFreshAutoLayer(false);
         state.bezier = { anchors: [], dragMode: null, dragIdx: -1, hoverPt: null };
         bezierBar.classList.remove('hidden');
       }
@@ -1644,15 +1859,20 @@
     }
 
     if (state.tool === 'text') {
-      state.pendingTextPt = pt;
-      const pop = document.getElementById('text-popover');
-      pop.classList.remove('hidden');
-      const inp = document.getElementById('text-input');
-      inp.value = '';
-      inp.focus();
+      const hitT = hitTestText(pt, e);
+      if (hitT) {
+        selectTextItem(hitT.item);
+        openTextPopoverForEdit(hitT.item);
+      } else {
+        clearSelectedText();
+        openTextPopoverNew(pt);
+      }
       return;
     }
 
+    if (state.tool !== 'eraser') {
+      ensureFreshAutoLayer(false);
+    }
     state.isDrawing = true;
     state.startPt = pt;
     state.points = [pt];
@@ -1663,7 +1883,11 @@
   });
 
   drawCanvas.addEventListener('pointermove', (e) => {
-    if (state.isPanning || activePointers.size >= 2) return;
+    if (state.isPanning || activePointers.size >= 2) {
+      hideTouchCursor();
+      return;
+    }
+    updateTouchCursor(e);
 
     const pt = getCanvasPoint(e);
 
@@ -1767,7 +1991,42 @@
       return;
     }
 
+    if (state.tool === 'lasso' && state.isDrawing) {
+      state.lassoPoints.push(pt);
+      previewCtx.clearRect(0, 0, WIDTH, HEIGHT);
+      if (state.lassoPoints.length > 1) {
+        previewCtx.save();
+        previewCtx.strokeStyle = '#4f8cff';
+        previewCtx.fillStyle = 'rgba(79, 140, 255, 0.1)';
+        previewCtx.lineWidth = 2;
+        previewCtx.setLineDash([6, 4]);
+        previewCtx.beginPath();
+        previewCtx.moveTo(state.lassoPoints[0].x, state.lassoPoints[0].y);
+        for (let i = 1; i < state.lassoPoints.length; i++) {
+          previewCtx.lineTo(state.lassoPoints[i].x, state.lassoPoints[i].y);
+        }
+        previewCtx.closePath();
+        previewCtx.fill();
+        previewCtx.stroke();
+        previewCtx.restore();
+      }
+      return;
+    }
+
     if (state.tool === 'select') {
+      if (state.textDrag && state.selectedTextId) {
+        const item = getActiveLayerTexts().find(t => t.id === state.selectedTextId);
+        if (item) {
+          if (state.textDrag.mode === 'rotate') {
+            item.angle = Math.atan2(pt.y - item.y, pt.x - item.x) + Math.PI / 2;
+          } else {
+            item.x = pt.x - state.textDrag.offsetX;
+            item.y = pt.y - state.textDrag.offsetY;
+          }
+          renderActiveTexts();
+        }
+        return;
+      }
       const sel = state.selection;
       if (sel && sel.rotating) {
         const cx = sel.x + sel.w / 2, cy = sel.y + sel.h / 2;
@@ -1782,8 +2041,23 @@
         return;
       }
       if (sel && sel.resizing) {
-        sel.w = Math.max(16, pt.x - sel.x);
-        sel.h = Math.max(16, pt.y - sel.y);
+        // Compute resize in local rotated coords so resizing never jumps when rotated
+        const cx = sel.x + sel.w / 2;
+        const cy = sel.y + sel.h / 2;
+        const a = -(sel.angle || 0);
+        const lx = (pt.x - cx) * Math.cos(a) - (pt.y - cy) * Math.sin(a);
+        const ly = (pt.x - cx) * Math.sin(a) + (pt.y - cy) * Math.cos(a);
+        const newW = Math.max(20, Math.min(WIDTH, sel.w / 2 + lx));
+        const newH = Math.max(20, Math.min(HEIGHT, sel.h / 2 + ly));
+        const dW = newW - sel.w;
+        const dH = newH - sel.h;
+        // Keep top-left corner anchored in local space
+        const shiftX = (dW / 2) * Math.cos(sel.angle || 0) - (dH / 2) * Math.sin(sel.angle || 0);
+        const shiftY = (dW / 2) * Math.sin(sel.angle || 0) + (dH / 2) * Math.cos(sel.angle || 0);
+        sel.w = newW;
+        sel.h = newH;
+        sel.x = cx + shiftX - sel.w / 2;
+        sel.y = cy + shiftY - sel.h / 2;
         renderSelectionPreview();
         return;
       }
@@ -1847,6 +2121,7 @@
   });
 
   drawCanvas.addEventListener('pointerup', (e) => {
+    hideTouchCursor();
     if (state.isPanning) {
       state.isPanning = false;
       lastPan = null;
@@ -1903,7 +2178,61 @@
       return;
     }
 
+    if (state.tool === 'lasso' && state.isDrawing) {
+      state.isDrawing = false;
+      previewCtx.clearRect(0, 0, WIDTH, HEIGHT);
+      const pts = state.lassoPoints;
+      state.lassoPoints = [];
+      if (pts.length >= 3) {
+        let minX = WIDTH, minY = HEIGHT, maxX = 0, maxY = 0;
+        for (const p of pts) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const x = Math.max(0, Math.floor(minX));
+        const y = Math.max(0, Math.floor(minY));
+        const w = Math.min(WIDTH - x, Math.ceil(maxX - x));
+        const h = Math.min(HEIGHT - y, Math.ceil(maxY - y));
+        if (w > 6 && h > 6) {
+          const off = document.createElement('canvas');
+          off.width = w;
+          off.height = h;
+          const octx = off.getContext('2d');
+          octx.save();
+          octx.beginPath();
+          octx.moveTo(pts[0].x - x, pts[0].y - y);
+          for (let i = 1; i < pts.length; i++) octx.lineTo(pts[i].x - x, pts[i].y - y);
+          octx.closePath();
+          octx.clip();
+          octx.drawImage(drawCanvas, x, y, w, h, 0, 0, w, h);
+          octx.restore();
+
+          drawCtx.save();
+          drawCtx.globalCompositeOperation = 'destination-out';
+          drawCtx.beginPath();
+          drawCtx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i++) drawCtx.lineTo(pts[i].x, pts[i].y);
+          drawCtx.closePath();
+          drawCtx.fill();
+          drawCtx.restore();
+
+          state.selection = { x, y, w, h, canvas: off, angle: 0, dragging: false, resizing: false, rotating: false, offsetX: 0, offsetY: 0 };
+          selectTool('select');
+          selectionBar.classList.remove('hidden');
+          renderSelectionPreview();
+        }
+      }
+      return;
+    }
+
     if (state.tool === 'select') {
+      if (state.textDrag) {
+        state.textDrag = null;
+        pushHistory();
+        return;
+      }
       if (state.selection && (state.selection.dragging || state.selection.resizing || state.selection.rotating)) {
         state.selection.dragging = false;
         state.selection.resizing = false;
@@ -1956,11 +2285,20 @@
     pushHistory();
   });
 
-  drawCanvas.addEventListener('dblclick', () => {
+  drawCanvas.addEventListener('dblclick', (e) => {
     if (state.tool === 'bezier' && state.bezier) {
       // Remove duplicate anchor added by the second click of dblclick
       if (state.bezier.anchors.length > 2) state.bezier.anchors.pop();
       finishBezier(false);
+      return;
+    }
+    if (state.tool === 'select' || state.tool === 'text') {
+      const pt = getCanvasPoint(e);
+      const hitT = hitTestText(pt, e);
+      if (hitT) {
+        selectTextItem(hitT.item);
+        openTextPopoverForEdit(hitT.item);
+      }
     }
   });
 
@@ -1969,52 +2307,398 @@
   });
 
   drawCanvas.addEventListener('pointerleave', () => {
+    hideTouchCursor();
     if (state.activeStamp) previewCtx.clearRect(0, 0, WIDTH, HEIGHT);
   });
+  drawCanvas.addEventListener('pointercancel', hideTouchCursor);
+
+  // Editable Text Helpers
+  const textBar = document.getElementById('text-bar');
+
+  function getFontCss(fontKey, size) {
+    if (fontKey === 'sans') return `bold ${size}px "Segoe UI", Arial, sans-serif`;
+    if (fontKey === 'impact') return `bold ${size}px Impact, "Arial Black", sans-serif`;
+    return `bold ${size}px "Comic Sans MS", "Segoe Print", cursive, sans-serif`;
+  }
+
+  function getActiveLayerTexts() {
+    const frame = state.frames[state.currentFrame];
+    if (!frame) return [];
+    ensureFrameLayers(frame);
+    return frame.layers[frame.activeLayer].texts;
+  }
+
+  function measureTextItem(ctx, item) {
+    ctx.save();
+    ctx.font = getFontCss(item.font || 'comic', item.size);
+    const lines = String(item.text || '').split('\n');
+    let maxW = 24;
+    for (const line of lines) {
+      const lw = ctx.measureText(line).width + 16;
+      if (lw > maxW) maxW = lw;
+    }
+    const lineHeight = Number(item.size) * 1.25;
+    const h = Math.max(24, lines.length * lineHeight);
+    ctx.restore();
+    return { w: maxW, h, lines, lineHeight };
+  }
+
+  function drawTextItem(ctx, item) {
+    const { w, lines, lineHeight } = measureTextItem(ctx, item);
+    const align = item.align || 'center';
+    const startY = -((lines.length - 1) * lineHeight) / 2;
+    let drawX = 0;
+    if (align === 'left') drawX = -w / 2 + 8;
+    else if (align === 'right') drawX = w / 2 - 8;
+
+    ctx.save();
+    ctx.translate(item.x, item.y);
+    ctx.rotate(item.angle || 0);
+    ctx.fillStyle = item.color || '#111111';
+    ctx.font = getFontCss(item.font || 'comic', item.size);
+    ctx.textAlign = align;
+    ctx.textBaseline = 'middle';
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, drawX, startY + idx * lineHeight);
+    });
+    ctx.restore();
+  }
+
+  function renderActiveTexts() {
+    textLayerCtx.clearRect(0, 0, WIDTH, HEIGHT);
+    const frame = state.frames[state.currentFrame];
+    if (!frame) return;
+    ensureFrameLayers(frame);
+    const layer = frame.layers[frame.activeLayer];
+    textLayerCanvas.style.opacity = layer.visible ? '1' : '0.15';
+    for (const item of layer.texts) {
+      drawTextItem(textLayerCtx, item);
+    }
+
+    if (state.selectedTextId) {
+      const selItem = layer.texts.find(t => t.id === state.selectedTextId);
+      if (selItem) {
+        const { w, h } = measureTextItem(textLayerCtx, selItem);
+        previewCtx.clearRect(0, 0, WIDTH, HEIGHT);
+        previewCtx.save();
+        previewCtx.translate(selItem.x, selItem.y);
+        previewCtx.rotate(selItem.angle || 0);
+        previewCtx.strokeStyle = '#4f8cff';
+        previewCtx.lineWidth = 2;
+        previewCtx.setLineDash([6, 4]);
+        previewCtx.strokeRect(-w / 2, -h / 2, w, h);
+        previewCtx.setLineDash([]);
+        // Green rotate handle
+        previewCtx.strokeStyle = '#3fb950';
+        previewCtx.beginPath();
+        previewCtx.moveTo(0, -h / 2);
+        previewCtx.lineTo(0, -h / 2 - 26);
+        previewCtx.stroke();
+        previewCtx.fillStyle = '#3fb950';
+        previewCtx.strokeStyle = '#ffffff';
+        previewCtx.beginPath();
+        previewCtx.arc(0, -h / 2 - 26, 8, 0, Math.PI * 2);
+        previewCtx.fill();
+        previewCtx.stroke();
+        previewCtx.restore();
+      } else {
+        clearSelectedText();
+      }
+    }
+  }
+
+  function clearSelectedText() {
+    if (!state.selectedTextId) return;
+    state.selectedTextId = null;
+    state.textDrag = null;
+    textBar.classList.add('hidden');
+    if (!state.selection && !state.puppet && !state.warp && !state.bezier) {
+      previewCtx.clearRect(0, 0, WIDTH, HEIGHT);
+    }
+  }
+
+  function selectTextItem(item) {
+    if (state.selection) commitSelection();
+    state.selectedTextId = item.id;
+    textBar.classList.remove('hidden');
+    renderActiveTexts();
+  }
+
+  function hitTestText(pt, e) {
+    const texts = getActiveLayerTexts();
+    const rHit = hitRad(e, 14);
+    if (state.selectedTextId) {
+      const selItem = texts.find(t => t.id === state.selectedTextId);
+      if (selItem) {
+        const { h } = measureTextItem(textLayerCtx, selItem);
+        const dist = h / 2 + 26;
+        const a = (selItem.angle || 0) - Math.PI / 2;
+        const rx = selItem.x + Math.cos(a) * dist;
+        const ry = selItem.y + Math.sin(a) * dist;
+        if (Math.hypot(pt.x - rx, pt.y - ry) <= rHit) {
+          return { item: selItem, hitRotate: true };
+        }
+      }
+    }
+    for (let i = texts.length - 1; i >= 0; i--) {
+      const item = texts[i];
+      const { w, h } = measureTextItem(textLayerCtx, item);
+      const a = -(item.angle || 0);
+      const lx = (pt.x - item.x) * Math.cos(a) - (pt.y - item.y) * Math.sin(a);
+      const ly = (pt.x - item.x) * Math.sin(a) + (pt.y - item.y) * Math.cos(a);
+      if (Math.abs(lx) <= w / 2 + 8 && Math.abs(ly) <= h / 2 + 8) {
+        return { item, hitRotate: false };
+      }
+    }
+    return null;
+  }
+
+  function openTextPopoverNew(pt) {
+    state.pendingTextPt = pt;
+    state.editingTextId = null;
+    const pop = document.getElementById('text-popover');
+    document.getElementById('text-input').value = '';
+    document.getElementById('text-color').value = state.color;
+    document.getElementById('text-align').value = 'center';
+    document.getElementById('btn-text-ok').textContent = 'Add';
+    pop.classList.remove('hidden');
+    document.getElementById('text-input').focus();
+  }
+
+  function openTextPopoverForEdit(item) {
+    state.editingTextId = item.id;
+    state.pendingTextPt = { x: item.x, y: item.y };
+    const pop = document.getElementById('text-popover');
+    const inp = document.getElementById('text-input');
+    inp.value = item.text;
+    document.getElementById('text-size').value = String(item.size);
+    document.getElementById('text-font').value = item.font || 'comic';
+    document.getElementById('text-align').value = item.align || 'center';
+    document.getElementById('text-color').value = item.color || '#111111';
+    document.getElementById('btn-text-ok').textContent = 'Save';
+    pop.classList.remove('hidden');
+    inp.focus();
+  }
 
   // Text Tool Popover
   function commitText() {
-    const val = document.getElementById('text-input').value.trim();
-    const size = document.getElementById('text-size').value;
-    if (val && state.pendingTextPt) {
-      drawCtx.save();
-      drawCtx.fillStyle = state.color;
-      drawCtx.font = `bold ${size}px "Comic Sans MS", "Segoe Print", cursive, sans-serif`;
-      drawCtx.textBaseline = 'middle';
-      drawCtx.fillText(val, state.pendingTextPt.x, state.pendingTextPt.y);
-      drawCtx.restore();
-      pushHistory();
-    }
+    const val = document.getElementById('text-input').value.replace(/\r\n/g, '\n').trim();
+    const size = Number(document.getElementById('text-size').value) || 44;
+    const font = document.getElementById('text-font').value || 'comic';
+    const align = document.getElementById('text-align').value || 'center';
+    const color = document.getElementById('text-color').value || state.color;
     document.getElementById('text-popover').classList.add('hidden');
+    if (!val) {
+      state.editingTextId = null;
+      return;
+    }
+
+    if (state.editingTextId) {
+      const item = getActiveLayerTexts().find(t => t.id === state.editingTextId);
+      if (item) {
+        item.text = val;
+        item.size = size;
+        item.font = font;
+        item.align = align;
+        item.color = color;
+        selectTextItem(item);
+        pushHistory();
+      }
+      state.editingTextId = null;
+      return;
+    }
+
+    if (state.pendingTextPt) {
+      ensureFreshAutoLayer(true);
+      const texts = getActiveLayerTexts();
+      const newItem = {
+        id: 'txt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        text: val,
+        x: state.pendingTextPt.x,
+        y: state.pendingTextPt.y,
+        size,
+        font,
+        align,
+        color,
+        angle: 0,
+      };
+      texts.push(newItem);
+      selectTextItem(newItem);
+      pushHistory();
+      const frame = state.frames[state.currentFrame];
+      if (frame && frame.activeLayer < frame.layers.length - 1) {
+        showToast('Tip: Move this layer Up (⬆) to show text above upper layers');
+      }
+    }
   }
   document.getElementById('btn-text-ok').addEventListener('click', commitText);
   document.getElementById('btn-text-cancel').addEventListener('click', () => {
+    state.editingTextId = null;
     document.getElementById('text-popover').classList.add('hidden');
   });
   document.getElementById('text-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') commitText();
-    if (e.key === 'Escape') document.getElementById('text-popover').classList.add('hidden');
+    // Enter adds a new line; Ctrl+Enter (or Cmd+Enter) saves the text
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      commitText();
+    }
+    if (e.key === 'Escape') {
+      state.editingTextId = null;
+      document.getElementById('text-popover').classList.add('hidden');
+    }
   });
 
-  // Custom Reusable Stamps (My Saved Parts / Heads — persisted in localStorage)
-  const CUSTOM_STAMPS_KEY = 'doodleStudio.customStamps.v1';
+  // Text Selection Action Bar buttons
+  document.getElementById('btn-tbar-edit').addEventListener('click', () => {
+    const item = getActiveLayerTexts().find(t => t.id === state.selectedTextId);
+    if (item) openTextPopoverForEdit(item);
+  });
+  document.getElementById('btn-tbar-shrink').addEventListener('click', () => {
+    const item = getActiveLayerTexts().find(t => t.id === state.selectedTextId);
+    if (!item) return;
+    item.size = Math.max(14, Math.round(item.size * 0.85));
+    renderActiveTexts();
+    pushHistory();
+  });
+  document.getElementById('btn-tbar-grow').addEventListener('click', () => {
+    const item = getActiveLayerTexts().find(t => t.id === state.selectedTextId);
+    if (!item) return;
+    item.size = Math.min(200, Math.round(item.size * 1.18));
+    renderActiveTexts();
+    pushHistory();
+  });
+  document.getElementById('btn-tbar-rot-l').addEventListener('click', () => {
+    const item = getActiveLayerTexts().find(t => t.id === state.selectedTextId);
+    if (!item) return;
+    item.angle = (item.angle || 0) - Math.PI / 12;
+    renderActiveTexts();
+    pushHistory();
+  });
+  document.getElementById('btn-tbar-rot-r').addEventListener('click', () => {
+    const item = getActiveLayerTexts().find(t => t.id === state.selectedTextId);
+    if (!item) return;
+    item.angle = (item.angle || 0) + Math.PI / 12;
+    renderActiveTexts();
+    pushHistory();
+  });
+  function nudgeSelectedText(dx, dy) {
+    const item = getActiveLayerTexts().find(t => t.id === state.selectedTextId);
+    if (!item) return;
+    item.x += dx;
+    item.y += dy;
+    renderActiveTexts();
+    pushHistory();
+  }
+  document.getElementById('btn-tbar-nudge-l').addEventListener('click', () => nudgeSelectedText(-3, 0));
+  document.getElementById('btn-tbar-nudge-u').addEventListener('click', () => nudgeSelectedText(0, -3));
+  document.getElementById('btn-tbar-nudge-d').addEventListener('click', () => nudgeSelectedText(0, 3));
+  document.getElementById('btn-tbar-nudge-r').addEventListener('click', () => nudgeSelectedText(3, 0));
+  document.getElementById('btn-tbar-dup').addEventListener('click', () => {
+    const texts = getActiveLayerTexts();
+    const item = texts.find(t => t.id === state.selectedTextId);
+    if (!item) return;
+    const copy = { ...item, id: 'txt_' + Date.now(), x: item.x + 28, y: item.y + 28 };
+    texts.push(copy);
+    selectTextItem(copy);
+    pushHistory();
+    showToast('Text duplicated!');
+  });
+  document.getElementById('btn-tbar-bake').addEventListener('click', () => {
+    const texts = getActiveLayerTexts();
+    const idx = texts.findIndex(t => t.id === state.selectedTextId);
+    if (idx === -1) return;
+    drawTextItem(drawCtx, texts[idx]);
+    texts.splice(idx, 1);
+    clearSelectedText();
+    renderActiveTexts();
+    pushHistory();
+    showToast('Text flattened to pixels!');
+  });
+  document.getElementById('btn-tbar-del').addEventListener('click', () => {
+    const texts = getActiveLayerTexts();
+    const idx = texts.findIndex(t => t.id === state.selectedTextId);
+    if (idx === -1) return;
+    texts.splice(idx, 1);
+    clearSelectedText();
+    renderActiveTexts();
+    pushHistory();
+    showToast('Text deleted');
+  });
+  document.getElementById('btn-tbar-done').addEventListener('click', clearSelectedText);
 
-  function loadCustomStamps() {
+  // Custom Reusable Stamps (My Saved Parts / Heads — persisted in IndexedDB + multi-tab sync)
+  const CUSTOM_STAMPS_KEY = 'doodleStudio.customStamps.v1';
+  const stampsBC = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('doodleStudio_stamps') : null;
+
+  function openStampsDB() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('doodleStudioDB', 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains('kv')) {
+          req.result.createObjectStore('kv');
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function idbGetStamps() {
+    const db = await openStampsDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('kv', 'readonly');
+      const req = tx.objectStore('kv').get(CUSTOM_STAMPS_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function idbSetStamps(arr) {
+    const db = await openStampsDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('kv', 'readwrite');
+      const req = tx.objectStore('kv').put(arr, CUSTOM_STAMPS_KEY);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function loadCustomStamps() {
     try {
-      const raw = localStorage.getItem(CUSTOM_STAMPS_KEY);
-      state.customStamps = raw ? JSON.parse(raw) : [];
+      let list = await idbGetStamps();
+      if (!list) {
+        // Migrate any existing stamps from localStorage
+        const raw = localStorage.getItem(CUSTOM_STAMPS_KEY);
+        list = raw ? JSON.parse(raw) : [];
+        if (list.length > 0) await idbSetStamps(list);
+      }
+      state.customStamps = Array.isArray(list) ? list : [];
     } catch {
-      state.customStamps = [];
+      try {
+        const raw = localStorage.getItem(CUSTOM_STAMPS_KEY);
+        state.customStamps = raw ? JSON.parse(raw) : [];
+      } catch {
+        state.customStamps = [];
+      }
     }
     renderCustomStamps();
   }
 
-  function persistCustomStamps() {
+  async function persistCustomStamps() {
     try {
-      localStorage.setItem(CUSTOM_STAMPS_KEY, JSON.stringify(state.customStamps));
+      await idbSetStamps(state.customStamps);
+      if (stampsBC) stampsBC.postMessage('updated');
     } catch {
-      showToast('Storage full — delete old custom stamps to save more.');
+      try {
+        localStorage.setItem(CUSTOM_STAMPS_KEY, JSON.stringify(state.customStamps));
+      } catch {
+        showToast('Storage full — delete old custom stamps to save more.');
+      }
     }
+  }
+
+  if (stampsBC) {
+    stampsBC.onmessage = () => loadCustomStamps();
   }
 
   function renderCustomStamps() {
@@ -2053,10 +2737,14 @@
       del.textContent = '×';
       del.title = 'Delete saved stamp';
       del.style.cssText = 'position:absolute;top:2px;right:2px;width:18px;height:18px;padding:0;font-size:12px;line-height:1;background:rgba(0,0,0,0.6);color:#fff;border-radius:50%;';
-      del.addEventListener('click', (e) => {
+      del.addEventListener('click', async (e) => {
         e.stopPropagation();
+        try {
+          const latest = await idbGetStamps();
+          if (Array.isArray(latest)) state.customStamps = latest;
+        } catch {}
         state.customStamps.splice(idx, 1);
-        persistCustomStamps();
+        await persistCustomStamps();
         renderCustomStamps();
       });
 
@@ -2068,12 +2756,13 @@
 
   let pendingStampCanvas = null;
 
-  document.getElementById('btn-save-custom-stamp').addEventListener('click', () => {
+  document.getElementById('btn-save-custom-stamp').addEventListener('click', async () => {
     let cropCanvas = null;
     if (state.selection) {
       cropCanvas = state.selection.canvas;
     } else {
-      const b = findDrawingBounds();
+      const comp = await buildCompositeCanvasAsync();
+      const b = findDrawingBounds(comp);
       if (!b) {
         showToast('Draw something (or select a head with Select/Move) first!');
         return;
@@ -2081,7 +2770,7 @@
       cropCanvas = document.createElement('canvas');
       cropCanvas.width = b.w;
       cropCanvas.height = b.h;
-      cropCanvas.getContext('2d').drawImage(drawCanvas, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
+      cropCanvas.getContext('2d').drawImage(comp, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
     }
     pendingStampCanvas = cropCanvas;
     const pop = document.getElementById('stamp-name-popover');
@@ -2092,7 +2781,7 @@
     inp.select();
   });
 
-  function commitCustomStampName() {
+  async function commitCustomStampName() {
     const pop = document.getElementById('stamp-name-popover');
     const name = document.getElementById('stamp-name-input').value.trim();
     pop.classList.add('hidden');
@@ -2100,19 +2789,25 @@
       pendingStampCanvas = null;
       return;
     }
-    const maxDim = 260;
-    const scale = Math.min(1, maxDim / Math.max(pendingStampCanvas.width, pendingStampCanvas.height));
-    const w = Math.round(pendingStampCanvas.width * scale);
-    const h = Math.round(pendingStampCanvas.height * scale);
+    // Keep full original pixel resolution & line thickness (no downscaling!)
+    const w = pendingStampCanvas.width;
+    const h = pendingStampCanvas.height;
+    const dataUrl = pendingStampCanvas.toDataURL('image/png');
+    pendingStampCanvas = null;
+
+    // Pull latest from IndexedDB first so other open tabs are never overwritten
+    try {
+      const latest = await idbGetStamps();
+      if (Array.isArray(latest)) state.customStamps = latest;
+    } catch {}
 
     state.customStamps.push({
       name: name.slice(0, 14),
       w,
       h,
-      dataUrl: pendingStampCanvas.toDataURL('image/png'),
+      dataUrl,
     });
-    pendingStampCanvas = null;
-    persistCustomStamps();
+    await persistCustomStamps();
     renderCustomStamps();
     showToast(`Saved "${name}" to My Saved Parts!`);
   }
@@ -2177,6 +2872,7 @@
     document.getElementById('rig-bar').classList.add('hidden');
   });
   document.getElementById('btn-rig-bake').addEventListener('click', () => {
+    ensureFreshAutoLayer(true);
     rig.bakeToCanvas(drawCtx, Math.max(4, state.size), state.wobble ? 1.4 : 0);
     rig.hide();
     document.getElementById('rig-bar').classList.add('hidden');
@@ -2194,32 +2890,382 @@
     });
   });
 
-  // Frames / Poses
-  function initFrames() {
-    state.frames = [{ dataUrl: drawCanvas.toDataURL() }];
-    state.currentFrame = 0;
-    renderFramesList();
+  // Frames / Poses & Layers
+  function makeBlankDataUrl() {
+    const c = document.createElement('canvas');
+    c.width = WIDTH; c.height = HEIGHT;
+    return c.toDataURL();
   }
 
-  function saveCurrentFrameSnapshot() {
-    if (state.frames[state.currentFrame]) {
-      state.frames[state.currentFrame].dataUrl = drawCanvas.toDataURL();
-      renderFramesList();
+  function ensureFrameLayers(frame) {
+    if (!Array.isArray(frame.layers) || frame.layers.length === 0) {
+      frame.layers = [{ name: 'Layer 1', dataUrl: frame.dataUrl || makeBlankDataUrl(), visible: true, texts: [] }];
+      frame.activeLayer = 0;
+    }
+    for (const l of frame.layers) {
+      if (!Array.isArray(l.texts)) l.texts = [];
+    }
+    if (typeof frame.activeLayer !== 'number' || frame.activeLayer >= frame.layers.length) {
+      frame.activeLayer = 0;
+    }
+    return frame;
+  }
+
+  let otherLayerRenderSeq = 0;
+
+  async function buildCompositeCanvasAsync() {
+    const comp = document.createElement('canvas');
+    comp.width = WIDTH; comp.height = HEIGHT;
+    const cctx = comp.getContext('2d');
+    const frame = state.frames[state.currentFrame];
+    if (!frame) {
+      cctx.drawImage(drawCanvas, 0, 0);
+      return comp;
+    }
+    ensureFrameLayers(frame);
+    const activeIdx = frame.activeLayer;
+    // Load all non-active visible layers in parallel, then draw in EXACT bottom-to-top order (pixels + texts)
+    const loaded = await Promise.all(
+      frame.layers.map((layer, idx) => {
+        if (!layer.visible) return Promise.resolve(null);
+        if (idx === activeIdx) return Promise.resolve(drawCanvas);
+        return loadImageAsync(layer.dataUrl);
+      })
+    );
+    for (let idx = 0; idx < frame.layers.length; idx++) {
+      const layer = frame.layers[idx];
+      if (!layer.visible) continue;
+      if (loaded[idx]) cctx.drawImage(loaded[idx], 0, 0);
+      for (const t of layer.texts) drawTextItem(cctx, t);
+    }
+    return comp;
+  }
+
+  async function renderOtherLayers() {
+    const mySeq = ++otherLayerRenderSeq;
+    const frame = state.frames[state.currentFrame];
+    if (!frame) {
+      layersBelowCtx.clearRect(0, 0, WIDTH, HEIGHT);
+      layersAboveCtx.clearRect(0, 0, WIDTH, HEIGHT);
+      return;
+    }
+    ensureFrameLayers(frame);
+    const activeIdx = frame.activeLayer;
+    drawCanvas.style.opacity = frame.layers[activeIdx].visible ? '1' : '0.15';
+
+    const loaded = await Promise.all(
+      frame.layers.map((layer, idx) => {
+        if (idx === activeIdx || !layer.visible) return Promise.resolve(null);
+        return loadImageAsync(layer.dataUrl);
+      })
+    );
+    if (mySeq !== otherLayerRenderSeq) return; // superseded by a newer render
+
+    layersBelowCtx.clearRect(0, 0, WIDTH, HEIGHT);
+    layersAboveCtx.clearRect(0, 0, WIDTH, HEIGHT);
+    for (let idx = 0; idx < frame.layers.length; idx++) {
+      const layer = frame.layers[idx];
+      if (idx === activeIdx || !layer.visible) continue;
+      const targetCtx = idx < activeIdx ? layersBelowCtx : layersAboveCtx;
+      if (loaded[idx]) targetCtx.drawImage(loaded[idx], 0, 0);
+      for (const t of layer.texts) drawTextItem(targetCtx, t);
     }
   }
 
+  function renderLayersList() {
+    const list = document.getElementById('layers-list');
+    const frame = state.frames[state.currentFrame];
+    if (!list || !frame) return;
+    ensureFrameLayers(frame);
+    document.getElementById('layer-count').textContent = frame.layers.length;
+    list.innerHTML = '';
+
+    // Show top-most layer first (like Photoshop/Illustrator)
+    for (let i = frame.layers.length - 1; i >= 0; i--) {
+      const l = frame.layers[i];
+      const card = document.createElement('div');
+      card.className = 'frame-card' + (i === frame.activeLayer ? ' active' : '');
+      card.innerHTML = `
+        <img class="frame-thumb" src="${l.dataUrl}" alt="${l.name}" />
+        <div class="frame-meta">
+          <strong>${l.name}${l.texts && l.texts.length ? ` <span title="${l.texts.length} editable text(s)" style="font-size:11px;opacity:0.8;">🔤${l.texts.length}</span>` : ''}</strong>
+          <div style="display:flex;gap:4px;margin-top:4px;">
+            <button class="mini-btn l-vis" title="Show/Hide">${l.visible ? '👁' : '🚫'}</button>
+            ${i < frame.layers.length - 1 ? '<button class="mini-btn l-up" title="Move Up">⬆</button>' : ''}
+            ${i > 0 ? '<button class="mini-btn l-down" title="Move Down">⬇</button>' : ''}
+            ${frame.layers.length > 1 ? '<button class="mini-btn danger l-del" title="Delete Layer">🗑</button>' : ''}
+          </div>
+        </div>
+      `;
+      card.addEventListener('click', (e) => {
+        if (e.target.classList.contains('l-vis')) {
+          l.visible = !l.visible;
+          renderOtherLayers();
+          renderLayersList();
+          saveCurrentFrameSnapshot();
+        } else if (e.target.classList.contains('l-up')) {
+          if (state.selection) commitSelection();
+          saveActiveLayerToFrame();
+          [frame.layers[i], frame.layers[i + 1]] = [frame.layers[i + 1], frame.layers[i]];
+          if (frame.activeLayer === i) frame.activeLayer = i + 1;
+          else if (frame.activeLayer === i + 1) frame.activeLayer = i;
+          selectLayer(frame.activeLayer, false);
+        } else if (e.target.classList.contains('l-down')) {
+          if (state.selection) commitSelection();
+          saveActiveLayerToFrame();
+          [frame.layers[i], frame.layers[i - 1]] = [frame.layers[i - 1], frame.layers[i]];
+          if (frame.activeLayer === i) frame.activeLayer = i - 1;
+          else if (frame.activeLayer === i - 1) frame.activeLayer = i;
+          selectLayer(frame.activeLayer, false);
+        } else if (e.target.classList.contains('l-del')) {
+          if (!confirm(`Delete "${l.name}"? This cannot be undone.`)) return;
+          if (state.selection) commitSelection();
+          frame.layers.splice(i, 1);
+          const next = Math.min(frame.activeLayer, frame.layers.length - 1);
+          selectLayer(next, false);
+        } else if (i !== frame.activeLayer) {
+          selectLayer(i, true);
+        }
+      });
+      list.appendChild(card);
+    }
+  }
+
+  function saveActiveLayerToFrame() {
+    const frame = state.frames[state.currentFrame];
+    if (!frame) return;
+    ensureFrameLayers(frame);
+    frame.layers[frame.activeLayer].dataUrl = drawCanvas.toDataURL();
+  }
+
+  async function selectLayer(idx, savePrev = true) {
+    if (state.selection) commitSelection();
+    clearSelectedText();
+    const frame = state.frames[state.currentFrame];
+    if (!frame) return;
+    if (savePrev) saveActiveLayerToFrame();
+    frame.activeLayer = idx;
+    const img = await loadImageAsync(frame.layers[idx].dataUrl);
+    drawCtx.clearRect(0, 0, WIDTH, HEIGHT);
+    if (img) drawCtx.drawImage(img, 0, 0);
+    const textsCopy = JSON.parse(JSON.stringify(frame.layers[idx].texts || []));
+    state.history = [{ img: drawCtx.getImageData(0, 0, WIDTH, HEIGHT), texts: textsCopy }];
+    state.historyIdx = 0;
+    renderActiveTexts();
+    await renderOtherLayers();
+    renderLayersList();
+  }
+
+  function ensureFreshAutoLayer(isObject) {
+    const enabled = isObject ? state.autoLayerObjects : state.autoLayerStrokes;
+    if (!enabled) return;
+    if (!findDrawingBounds(drawCanvas) && getActiveLayerTexts().length === 0) return;
+    const frame = state.frames[state.currentFrame];
+    if (!frame) return;
+    saveActiveLayerToFrame();
+    frame.layers.push({ name: `Layer ${frame.layers.length + 1}`, dataUrl: makeBlankDataUrl(), visible: true, texts: [] });
+    frame.activeLayer = frame.layers.length - 1;
+    drawCtx.clearRect(0, 0, WIDTH, HEIGHT);
+    state.history = [{ img: drawCtx.getImageData(0, 0, WIDTH, HEIGHT), texts: [] }];
+    state.historyIdx = 0;
+    renderActiveTexts();
+    renderOtherLayers();
+    renderLayersList();
+  }
+
+  document.getElementById('chk-autolayer-obj').addEventListener('change', (e) => {
+    state.autoLayerObjects = e.target.checked;
+  });
+  document.getElementById('chk-autolayer-stroke').addEventListener('change', (e) => {
+    state.autoLayerStrokes = e.target.checked;
+  });
+
+  document.getElementById('btn-layer-add').addEventListener('click', () => {
+    if (state.selection) commitSelection();
+    const frame = state.frames[state.currentFrame];
+    if (!frame) return;
+    saveActiveLayerToFrame();
+    frame.layers.push({ name: `Layer ${frame.layers.length + 1}`, dataUrl: makeBlankDataUrl(), visible: true, texts: [] });
+    selectLayer(frame.layers.length - 1, false);
+    showToast(`Added Layer ${frame.layers.length}!`);
+  });
+
+  function loadImageAsync(src) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  let isMergingLayers = false;
+  document.getElementById('btn-layer-merge').addEventListener('click', async () => {
+    if (isMergingLayers) return;
+    const frame = state.frames[state.currentFrame];
+    if (!frame || frame.activeLayer === 0) {
+      showToast('Select a layer above Layer 1 to merge down');
+      return;
+    }
+    const topName = frame.layers[frame.activeLayer].name;
+    const botName = frame.layers[frame.activeLayer - 1].name;
+    if (!confirm(`Merge "${topName}" down into "${botName}"?`)) return;
+    isMergingLayers = true;
+    try {
+      // Commit any active selection FIRST so moved/pasted objects aren't lost!
+      if (state.selection) commitSelection();
+      const topIdx = frame.activeLayer;
+      const botIdx = topIdx - 1;
+      const c = document.createElement('canvas');
+      c.width = WIDTH; c.height = HEIGHT;
+      const ctx = c.getContext('2d');
+      const botImg = await loadImageAsync(frame.layers[botIdx].dataUrl);
+      if (botImg) ctx.drawImage(botImg, 0, 0);
+      // Draw current active layer directly from drawCanvas (no async race!)
+      ctx.drawImage(drawCanvas, 0, 0);
+
+      frame.layers[botIdx].dataUrl = c.toDataURL();
+      frame.layers[botIdx].visible = true;
+      frame.layers[botIdx].texts = [
+        ...(frame.layers[botIdx].texts || []),
+        ...(frame.layers[topIdx].texts || [])
+      ];
+      frame.layers.splice(topIdx, 1);
+      frame.activeLayer = botIdx;
+
+      drawCtx.clearRect(0, 0, WIDTH, HEIGHT);
+      drawCtx.drawImage(c, 0, 0);
+      state.history = [{ img: drawCtx.getImageData(0, 0, WIDTH, HEIGHT), texts: JSON.parse(JSON.stringify(frame.layers[botIdx].texts)) }];
+      state.historyIdx = 0;
+
+      renderActiveTexts();
+      await renderOtherLayers();
+      await saveCurrentFrameSnapshot();
+      showToast('Merged layer down!');
+    } finally {
+      isMergingLayers = false;
+    }
+  });
+
+  document.getElementById('btn-layer-merge-all').addEventListener('click', async () => {
+    const frame = state.frames[state.currentFrame];
+    if (!frame || frame.layers.length <= 1) {
+      showToast('Only 1 layer exists');
+      return;
+    }
+    if (!confirm(`Merge all ${frame.layers.length} layers into Layer 1?`)) return;
+    if (state.selection) commitSelection();
+    clearSelectedText();
+    saveActiveLayerToFrame();
+    // Merge pixels only across layers, while keeping all editable texts intact!
+    const allTexts = [];
+    for (const l of frame.layers) {
+      if (l.visible && Array.isArray(l.texts)) allTexts.push(...l.texts);
+    }
+    const comp = await buildCompositeCanvasAsync();
+    // Redraw pixels without texts onto layer 1 if we want texts to remain editable
+    const pixComp = document.createElement('canvas');
+    pixComp.width = WIDTH; pixComp.height = HEIGHT;
+    const pctx = pixComp.getContext('2d');
+    const loaded = await Promise.all(frame.layers.map((l, idx) => !l.visible ? null : (idx === frame.activeLayer ? drawCanvas : loadImageAsync(l.dataUrl))));
+    for (const img of loaded) { if (img) pctx.drawImage(img, 0, 0); }
+
+    frame.layers = [{ name: 'Layer 1', dataUrl: pixComp.toDataURL(), visible: true, texts: allTexts }];
+    frame.activeLayer = 0;
+    frame.dataUrl = comp.toDataURL();
+    drawCtx.clearRect(0, 0, WIDTH, HEIGHT);
+    drawCtx.drawImage(pixComp, 0, 0);
+    state.history = [{ img: drawCtx.getImageData(0, 0, WIDTH, HEIGHT), texts: JSON.parse(JSON.stringify(allTexts)) }];
+    state.historyIdx = 0;
+    renderActiveTexts();
+    await renderOtherLayers();
+    renderLayersList();
+    renderFramesList();
+    showToast('All visible layers merged into Layer 1!');
+  });
+
+  function initFrames() {
+    const blank = drawCanvas.toDataURL();
+    state.frames = [{ dataUrl: blank, layers: [{ name: 'Layer 1', dataUrl: blank, visible: true, texts: [] }], activeLayer: 0 }];
+    state.currentFrame = 0;
+    renderActiveTexts();
+    renderOtherLayers();
+    renderLayersList();
+    renderFramesList();
+  }
+
+  const DRAFT_KEY = 'doodleStudio.autoDraft.v1';
+  let autoSaveTimer = null;
+
+  function scheduleAutoSave() {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(async () => {
+      try {
+        const db = await openStampsDB();
+        const payload = {
+          currentFrame: state.currentFrame,
+          frames: state.frames,
+          savedAt: Date.now(),
+        };
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('kv', 'readwrite');
+          const req = tx.objectStore('kv').put(payload, DRAFT_KEY);
+          req.onsuccess = () => resolve();
+          req.onerror = () => reject(req.error);
+        });
+      } catch {}
+    }, 1200);
+  }
+
+  async function loadAutoDraft() {
+    try {
+      const db = await openStampsDB();
+      const draft = await new Promise((resolve, reject) => {
+        const tx = db.transaction('kv', 'readonly');
+        const req = tx.objectStore('kv').get(DRAFT_KEY);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+      if (draft && Array.isArray(draft.frames) && draft.frames.length > 0) {
+        state.frames = draft.frames;
+        const idx = Math.max(0, Math.min(draft.currentFrame || 0, state.frames.length - 1));
+        loadFrame(idx);
+        showToast('⚡ Restored your last offline draft!');
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  async function saveCurrentFrameSnapshot() {
+    const frame = state.frames[state.currentFrame];
+    if (!frame) return;
+    saveActiveLayerToFrame();
+    const comp = await buildCompositeCanvasAsync();
+    frame.dataUrl = comp.toDataURL();
+    renderLayersList();
+    renderFramesList();
+    scheduleAutoSave();
+  }
+
   function loadFrame(idx) {
+    clearSelectedText();
     state.currentFrame = idx;
+    const frame = ensureFrameLayers(state.frames[idx]);
     const img = new Image();
     img.onload = () => {
       drawCtx.clearRect(0, 0, WIDTH, HEIGHT);
       drawCtx.drawImage(img, 0, 0);
-      state.history = [drawCtx.getImageData(0, 0, WIDTH, HEIGHT)];
+      const textsCopy = JSON.parse(JSON.stringify(frame.layers[frame.activeLayer].texts || []));
+      state.history = [{ img: drawCtx.getImageData(0, 0, WIDTH, HEIGHT), texts: textsCopy }];
       state.historyIdx = 0;
+      renderActiveTexts();
+      renderOtherLayers();
+      renderLayersList();
       renderOnionSkin();
       renderFramesList();
     };
-    img.src = state.frames[idx].dataUrl;
+    img.src = frame.layers[frame.activeLayer].dataUrl;
   }
 
   function renderOnionSkin() {
@@ -2271,32 +3317,44 @@
 
   document.getElementById('btn-frame-dup').addEventListener('click', () => {
     saveCurrentFrameSnapshot();
-    const copyUrl = state.frames[state.currentFrame].dataUrl;
-    state.frames.splice(state.currentFrame + 1, 0, { dataUrl: copyUrl });
+    const cur = state.frames[state.currentFrame];
+    const clonedLayers = cur.layers.map(l => ({ ...l, texts: JSON.parse(JSON.stringify(l.texts || [])) }));
+    state.frames.splice(state.currentFrame + 1, 0, {
+      dataUrl: cur.dataUrl,
+      layers: clonedLayers,
+      activeLayer: cur.activeLayer,
+    });
     loadFrame(state.currentFrame + 1);
     showToast('Pose duplicated!');
   });
 
-  // Insert Image onto Drawing (as movable/resizable/warpable selection)
+  // Insert Image onto Drawing (keeps full crisp resolution!)
   function insertImageObj(img) {
     if (state.selection) commitSelection();
+    ensureFreshAutoLayer(true);
     selectTool('select');
-    const maxDim = 520;
-    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-    const w = Math.max(20, Math.round(img.width * scale));
-    const h = Math.max(20, Math.round(img.height * scale));
+
+    // Keep full resolution up to canvas size (2400x1500) so re-imported PNGs never lose quality
+    const capScale = Math.min(1, WIDTH / img.width, HEIGHT / img.height);
+    const srcW = Math.max(20, Math.round(img.width * capScale));
+    const srcH = Math.max(20, Math.round(img.height * capScale));
     const off = document.createElement('canvas');
-    off.width = w;
-    off.height = h;
-    off.getContext('2d').drawImage(img, 0, 0, w, h);
+    off.width = srcW;
+    off.height = srcH;
+    off.getContext('2d').drawImage(img, 0, 0, srcW, srcH);
+
+    // Display at 1:1 original size (or fit nicely inside artboard if huge external photo)
+    const dispScale = Math.min(1, 1100 / Math.max(srcW, srcH));
+    const w = Math.round(srcW * dispScale);
+    const h = Math.round(srcH * dispScale);
 
     // Center inside the 1280x720 artboard area
     const x = Math.round(WIDTH / 2 - w / 2);
     const y = Math.round(HEIGHT / 2 - h / 2);
-    state.selection = { x, y, w, h, canvas: off, dragging: false, resizing: false, offsetX: 0, offsetY: 0 };
+    state.selection = { x, y, w, h, canvas: off, angle: 0, dragging: false, resizing: false, rotating: false, offsetX: 0, offsetY: 0 };
     selectionBar.classList.remove('hidden');
     renderSelectionPreview();
-    showToast('Image inserted! Drag to move, resize, or click 📌 Warp to fit a board!');
+    showToast('Image inserted at full quality! Drag to move, resize, or click 📌 Warp.');
   }
 
   document.getElementById('btn-insert-img').addEventListener('click', () => {
@@ -2388,8 +3446,10 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  document.getElementById('btn-export-trans').addEventListener('click', () => {
-    const b = findDrawingBounds();
+  document.getElementById('btn-export-trans').addEventListener('click', async () => {
+    if (state.selection) commitSelection();
+    const comp = await buildCompositeCanvasAsync();
+    const b = findDrawingBounds(comp);
     if (!b) {
       showToast('Draw something first!');
       return;
@@ -2397,20 +3457,22 @@
     const crop = document.createElement('canvas');
     crop.width = b.w;
     crop.height = b.h;
-    crop.getContext('2d').drawImage(drawCanvas, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
+    crop.getContext('2d').drawImage(comp, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
     crop.toBlob((blob) => {
       downloadBlob(blob, `doodle-pose-${state.currentFrame + 1}-transparent.png`);
       showToast('Exported tightly-cropped transparent PNG!');
     }, 'image/png');
   });
 
-  document.getElementById('btn-export-white').addEventListener('click', () => {
+  document.getElementById('btn-export-white').addEventListener('click', async () => {
+    if (state.selection) commitSelection();
+    const comp = await buildCompositeCanvasAsync();
     const temp = document.createElement('canvas');
     temp.width = WIDTH; temp.height = HEIGHT;
     const tctx = temp.getContext('2d');
     tctx.fillStyle = '#ffffff';
     tctx.fillRect(0, 0, WIDTH, HEIGHT);
-    tctx.drawImage(drawCanvas, 0, 0);
+    tctx.drawImage(comp, 0, 0);
     temp.toBlob((blob) => {
       downloadBlob(blob, `doodle-pose-${state.currentFrame + 1}.png`);
       showToast('Exported white-background PNG!');
@@ -2419,7 +3481,9 @@
 
   document.getElementById('btn-copy-png').addEventListener('click', async () => {
     try {
-      const blob = await new Promise(res => drawCanvas.toBlob(res, 'image/png'));
+      if (state.selection) commitSelection();
+      const comp = await buildCompositeCanvasAsync();
+      const blob = await new Promise(res => comp.toBlob(res, 'image/png'));
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       showToast('Copied transparent PNG to clipboard!');
     } catch {
@@ -2477,6 +3541,9 @@
         e.preventDefault();
         duplicateSelection();
       }
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && state.selectedTextId) {
+      e.preventDefault();
+      document.getElementById('btn-tbar-del').click();
     } else if ((e.key === 'Delete' || e.key === 'Backspace') && state.selection) {
       e.preventDefault();
       deleteSelection();
@@ -2492,6 +3559,7 @@
       bezierBar.classList.add('hidden');
       previewCtx.clearRect(0, 0, WIDTH, HEIGHT);
     } else if (e.key.toLowerCase() === 'v') selectTool('select');
+    else if (e.key.toLowerCase() === 'q') selectTool('lasso');
     else if (e.key.toLowerCase() === 'h') selectTool('pan');
     else if (e.key.toLowerCase() === 'b') selectTool('pen');
     else if (e.key.toLowerCase() === 's') selectTool('steady');
@@ -2530,10 +3598,269 @@
   initFrames();
   pushHistory();
   fitCanvas();
+  loadAutoDraft();
   window.addEventListener('resize', fitCanvas);
 
   // Register offline PWA Service Worker
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js').catch(() => { });
   }
+
+  // =========================================================================
+  // AI Vector SVG Generator (Gemini writes <svg> with <g> layers -> Canvas!)
+  // =========================================================================
+  const aiKeyInput = document.getElementById('ai-api-key');
+  const aiModelSelect = document.getElementById('ai-model');
+  const aiModelsList = document.getElementById('ai-models-list');
+  const aiLogEl = document.getElementById('ai-log');
+  const aiRunBtn = document.getElementById('btn-ai-run');
+  const aiStopBtn = document.getElementById('btn-ai-stop');
+  const aiSvgSizeSelect = document.getElementById('ai-svg-size');
+  let aiRefBase64 = null;
+  let aiRefMime = null;
+  let lastAiSvg = '';
+  let aiAbortCtrl = null;
+
+  aiKeyInput.value = localStorage.getItem('doodleStudio.geminiKey') || '';
+  aiModelSelect.value = localStorage.getItem('doodleStudio.geminiModel') || 'gemini-2.5-flash';
+  aiKeyInput.addEventListener('input', () => {
+    localStorage.setItem('doodleStudio.geminiKey', aiKeyInput.value.trim());
+  });
+  aiModelSelect.addEventListener('input', () => {
+    localStorage.setItem('doodleStudio.geminiModel', aiModelSelect.value.trim());
+  });
+
+  document.getElementById('btn-ai-load-models').addEventListener('click', async () => {
+    const key = aiKeyInput.value.trim();
+    if (!key) { showToast('Paste your API key first!'); return; }
+    localStorage.setItem('doodleStudio.geminiKey', key);
+    try {
+      showToast('Loading available Gemini models...');
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || `Error ${res.status}`);
+      const models = (data.models || [])
+        .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+        .map(m => m.name.replace(/^models\//, ''))
+        .filter(name => name.includes('gemini'));
+      aiModelsList.innerHTML = '';
+      models.forEach(m => {
+        const opt = document.createElement('option');
+        opt.value = m;
+        aiModelsList.appendChild(opt);
+      });
+      showToast(`Loaded ${models.length} Gemini models! Click the model box to choose.`);
+      logAi(`📋 Loaded ${models.length} models. Tip: use gemini-2.5-flash or gemini-2.5-pro (avoid flash-lite for drawing).`);
+    } catch (err) {
+      showToast('Failed to load models');
+      logAi(`❌ ${err.message}`, true);
+    }
+  });
+
+  function logAi(msg, isErr = false) {
+    const div = document.createElement('div');
+    div.textContent = msg;
+    if (isErr) div.style.color = '#ff6b6b';
+    aiLogEl.appendChild(div);
+    aiLogEl.scrollTop = aiLogEl.scrollHeight;
+  }
+
+  document.getElementById('btn-ai-ref').addEventListener('click', () => {
+    document.getElementById('ai-ref-input').click();
+  });
+  document.getElementById('ai-ref-input').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const dataUrl = ev.target.result;
+      const [meta, b64] = dataUrl.split(',');
+      aiRefMime = (meta.match(/data:(.*?);/) || [])[1] || 'image/png';
+      aiRefBase64 = b64;
+      const prev = document.getElementById('ai-ref-preview');
+      prev.src = dataUrl;
+      prev.classList.remove('hidden');
+      document.getElementById('btn-ai-ref-clear').classList.remove('hidden');
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  });
+  document.getElementById('btn-ai-ref-clear').addEventListener('click', () => {
+    aiRefBase64 = null;
+    aiRefMime = null;
+    document.getElementById('ai-ref-preview').classList.add('hidden');
+    document.getElementById('btn-ai-ref-clear').classList.add('hidden');
+  });
+
+  async function getCanvasWithTraceSnapshotBase64() {
+    const comp = await buildCompositeCanvasAsync();
+    const snap = document.createElement('canvas');
+    snap.width = 960; snap.height = 540;
+    const sctx = snap.getContext('2d');
+    sctx.fillStyle = '#ffffff';
+    sctx.fillRect(0, 0, 960, 540);
+    // Draw Trace Photo at full clarity (if loaded) so AI can see & trace every detail
+    if (state.traceImg) {
+      const img = state.traceImg;
+      const scale = Math.min(WIDTH / img.width, HEIGHT / img.height) * 0.9;
+      const w = img.width * scale;
+      const h = img.height * scale;
+      const dx = (WIDTH - w) / 2 - 560;
+      const dy = (HEIGHT - h) / 2 - 390;
+      const k = 960 / 1280;
+      sctx.drawImage(img, dx * k, dy * k, w * k, h * k);
+    }
+    sctx.drawImage(comp, 560, 390, 1280, 720, 0, 0, 960, 540);
+    return snap.toDataURL('image/jpeg', 0.88).split(',')[1];
+  }
+
+  async function renderSvgStringToCanvas(svgStr, targetCtx, maxW, maxH, vbW, vbH) {
+    const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const img = await loadImageAsync(url);
+    URL.revokeObjectURL(url);
+    if (!img) return false;
+    const scale = Math.min(maxW / vbW, maxH / vbH);
+    const rw = Math.round(vbW * scale);
+    const rh = Math.round(vbH * scale);
+    targetCtx.drawImage(img, Math.round(WIDTH / 2 - rw / 2), Math.round(HEIGHT / 2 - rh / 2), rw, rh);
+    return true;
+  }
+
+  async function importSvgToLayers(svgCode) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(svgCode, 'image/svg+xml');
+    const svgEl = doc.querySelector('svg');
+    if (!svgEl) throw new Error('No valid <svg> returned by AI');
+    const viewBox = svgEl.getAttribute('viewBox') || '0 0 1000 700';
+    const vbParts = viewBox.trim().split(/[\s,]+/).map(Number);
+    const vbW = vbParts[2] > 0 ? vbParts[2] : 1000;
+    const vbH = vbParts[3] > 0 ? vbParts[3] : 700;
+    const targetW = Number(aiSvgSizeSelect.value) || 900;
+    const targetH = targetW >= 1280 ? 720 : Math.round(targetW * 0.72);
+
+    const defs = svgEl.querySelector('defs') ? svgEl.querySelector('defs').outerHTML : '';
+    const groups = [...svgEl.children].filter(el => el.tagName.toLowerCase() === 'g');
+
+    if (groups.length >= 2) {
+      for (const g of groups) {
+        const layerName = g.getAttribute('id') || 'AI Part';
+        const frame = state.frames[state.currentFrame];
+        const hasContent = findDrawingBounds(drawCanvas) !== null;
+        if (hasContent) {
+          saveActiveLayerToFrame();
+          frame.layers.push({ name: layerName, dataUrl: makeBlankDataUrl(), visible: true });
+          await selectLayer(frame.layers.length - 1, false);
+        } else {
+          frame.layers[frame.activeLayer].name = layerName;
+        }
+        const subSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}">${defs}${g.outerHTML}</svg>`;
+        await renderSvgStringToCanvas(subSvg, drawCtx, targetW, targetH, vbW, vbH);
+        pushHistory();
+      }
+      return groups.length;
+    } else {
+      const fullSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${viewBox}">${svgEl.innerHTML}</svg>`;
+      await renderSvgStringToCanvas(fullSvg, drawCtx, targetW, targetH, vbW, vbH);
+      pushHistory();
+      return 1;
+    }
+  }
+
+  aiStopBtn.addEventListener('click', () => {
+    if (aiAbortCtrl) {
+      aiAbortCtrl.abort();
+      aiAbortCtrl = null;
+      logAi('⏹ Stopped by user.');
+    }
+  });
+
+  aiRunBtn.addEventListener('click', async () => {
+    const apiKey = aiKeyInput.value.trim();
+    const promptText = document.getElementById('ai-prompt').value.trim();
+    const model = aiModelSelect.value.trim() || 'gemini-2.5-flash';
+    if (!apiKey) { showToast('Paste your Gemini API key first!'); return; }
+    if (!promptText) { showToast('Describe what you want AI to draw!'); return; }
+    if (model.includes('lite')) {
+      logAi('⚠️ Note: "flash-lite" is weak at SVG drawing. Switch to gemini-2.5-flash or gemini-2.5-pro for much better results!');
+    }
+
+    localStorage.setItem('doodleStudio.geminiKey', apiKey);
+    localStorage.setItem('doodleStudio.geminiModel', model);
+    aiLogEl.innerHTML = '';
+    aiAbortCtrl = new AbortController();
+    aiRunBtn.disabled = true;
+    aiRunBtn.textContent = '⏳ Generating SVG...';
+    aiStopBtn.classList.remove('hidden');
+
+    try {
+      const hasTrace = Boolean(state.traceImg);
+      const compCheck = await buildCompositeCanvasAsync();
+      const hasCanvasArt = findDrawingBounds(compCheck) !== null;
+      const shouldMatchCanvas = hasTrace || hasCanvasArt;
+
+      // Auto-select 1280x720 1:1 alignment when tracing a canvas/trace image
+      if (shouldMatchCanvas && aiSvgSizeSelect.value !== '1280') {
+        aiSvgSizeSelect.value = '1280';
+      }
+
+      const sysPrompt =
+        `You are an expert 2D cartoon & stickman vector illustrator (like Adobe Illustrator).\n` +
+        `Write clean, bold SVG code inside <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">...</svg>.\n` +
+        `STRICT RULES:\n` +
+        `1. Organize parts into top-level <g id="..."> groups (e.g. <g id="legs">, <g id="body">, <g id="arms">, <g id="head">, <g id="props">) so each part becomes its own editable layer!\n` +
+        `2. ALWAYS use closed outlines (end paths with Z, or use rect/polygon/ellipse/circle) so every shape can be recolored cleanly with Paint Bucket Fill.\n` +
+        `3. Use BOLD, thick cartoon outlines: stroke="#111111" stroke-width="6" to "10" (never thin 1-2px lines) with stroke-linecap="round" stroke-linejoin="round".\n` +
+        `4. Any text/labels/signs MUST be large, bold, and clearly readable (font-size="28" or larger, font-weight="bold").\n` +
+        `5. Keep background transparent (no background rect).\n` +
+        `6. IMPORTANT: You are given an image of the current 1280x720 canvas (including any Trace Photo or inserted image). ` +
+        `If the user asks to trace, redraw, or add to what is on the canvas, match the EXACT position and scale inside viewBox="0 0 1280 720" so your new layers align 1:1 with the canvas!\n` +
+        `7. Output ONLY the <svg>...</svg> block.`;
+
+      const parts = [{ text: promptText }];
+      if (lastAiSvg && !aiRefBase64 && !hasTrace) {
+        parts.push({ text: `Previous SVG you drew (edit/modify it if requested):\n${lastAiSvg}` });
+      }
+      if (shouldMatchCanvas) {
+        const canvasSnap = await getCanvasWithTraceSnapshotBase64();
+        parts.push({ text: hasTrace ? 'Current 1280x720 canvas WITH Trace Photo (trace/redraw at exact 1:1 position & scale):' : 'Current 1280x720 canvas (redraw/add at matching position & scale):' });
+        parts.push({ inlineData: { mimeType: 'image/jpeg', data: canvasSnap } });
+      }
+      if (aiRefBase64) {
+        parts.push({ text: 'Additional reference image:' });
+        parts.push({ inlineData: { mimeType: aiRefMime, data: aiRefBase64 } });
+      }
+
+      logAi(`🧠 Generating bold SVG with ${model}...`);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: aiAbortCtrl.signal,
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: sysPrompt }] },
+            contents: [{ role: 'user', parts }]
+          })
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || `API error ${res.status}`);
+
+      const rawText = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('\n');
+      const match = rawText.match(/<svg[\s\S]*?<\/svg>/i);
+      if (!match) throw new Error('Model did not return an <svg> block. Try gemini-2.5-flash or gemini-2.5-pro.');
+
+      lastAiSvg = match[0];
+      const count = await importSvgToLayers(lastAiSvg);
+      logAi(`✅ Rendered SVG across ${count} editable layer(s)! You can move, recolor, erase, or rig each part.`);
+    } catch (err) {
+      if (err.name !== 'AbortError') logAi(`❌ ${err.message}`, true);
+    } finally {
+      aiAbortCtrl = null;
+      aiRunBtn.disabled = false;
+      aiRunBtn.textContent = '✨ Draw on Canvas';
+      aiStopBtn.classList.add('hidden');
+    }
+  });
 })();

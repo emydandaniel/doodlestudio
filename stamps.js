@@ -19,7 +19,7 @@
   }
 
   function drawWobblyCircle(ctx, cx, cy, r, wobble = 1.4, fill = null) {
-    const steps = 24;
+    const steps = Math.max(36, Math.min(96, Math.round(r * 0.9)));
     ctx.beginPath();
     for (let i = 0; i <= steps; i++) {
       const a = (i / steps) * Math.PI * 2;
